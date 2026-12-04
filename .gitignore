@@ -7,6 +7,9 @@
 # Machine-specific settings (see local.env.example)
 /local.env
 
+# Private working notes between development sessions
+/HANDOFF.md
+
 # Generated caches and captures
 /assets/cache/
 /captures/

@@ -1,6 +1,6 @@
 //! Small image utilities for checking the renderer's output: cropping a
-//! region for a closer look, measuring how far two captures differ, and
-//! averaging a region's color.
+//! region for a closer look, measuring how far two captures differ,
+//! averaging a region's color, and resizing a capture (for the docs).
 
 use image::{Rgba, RgbaImage, imageops};
 
@@ -15,6 +15,15 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let image = image::open(input)?.to_rgba8();
             let region = imageops::crop_imm(&image, x.parse()?, y.parse()?, w.parse()?, h.parse()?);
             enlarge(&region.to_image(), scale).save(output)?;
+            Ok(())
+        }
+        ["resize", input, output, width] => {
+            // Lanczos, and RGB so that the result can also be a JPEG.
+            let image = image::open(input)?.to_rgb8();
+            let width: u32 = width.parse()?;
+            let height = (u64::from(image.height()) * u64::from(width) / u64::from(image.width()))
+                .max(1) as u32;
+            imageops::resize(&image, width, height, imageops::FilterType::Lanczos3).save(output)?;
             Ok(())
         }
         ["compare", a, b, output, rest @ ..] => {

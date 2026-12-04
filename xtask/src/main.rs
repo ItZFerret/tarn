@@ -47,8 +47,10 @@ Commands:
   image compare <a> <b> <out> [<x> <y> <w> <h> [scale]]
   image mean <in> <x> <y> <w> <h>
   image diff <a> <b> [<out>]
+  image resize <in> <out> <width>
                       Inspect captured screenshots: enlarge a region, put two
-                      captures side by side, or measure how much they differ
+                      captures side by side, or measure how much they differ;
+                      or resize one, keeping its shape (.png or .jpg)
   help                Show this message
 
 Settings (environment variable, or a line in local.env):

@@ -27,8 +27,7 @@
 //! the cache for the rest of the run.
 //!
 //! **Experimental: off unless built with the `radiance-cache` feature.** The
-//! SDK is a preview, and its first run in Tarn hung the GPU (see
-//! `HANDOFF.md`). Without the feature only the bindings below exist, so the
+//! SDK is a preview, and its first run in Tarn hung the GPU. Without the feature only the bindings below exist, so the
 //! trace pass's constants keep the layout its shader expects; they always
 //! tell it the cache is off, and the cache's shaders are never compiled.
 

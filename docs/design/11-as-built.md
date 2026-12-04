@@ -210,8 +210,8 @@ resolution with no temporal anti-aliasing.
   functions of time. None of them is in the acceleration structure. They
   cast no shadows and do not show in reflections or in the reference path
   tracer. Particles are shadowed by a march over the terrain heightmap, not
-  by rays: ray queries stay out of vertex shaders (see HANDOFF.md, 2026-12-04
-  afternoon). The lava's light reaches the scene through local lights that
+  by rays: ray queries stay out of vertex shaders (one there was a suspect,
+  never proven, in a GPU driver reset during development). The lava's light reaches the scene through local lights that
   the viewer places and flares with the bursts (`lava_burst_glow`).
 
 ### 10 Post and display

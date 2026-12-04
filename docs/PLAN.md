@@ -26,8 +26,8 @@ the second pass is current.
 ## Second pass (2026-12-04)
 
 What the second pass added. Numbers are from the RX 9070 XT, release build;
-captures are in the git-ignored `captures/`. [HANDOFF.md](../HANDOFF.md)
-records which pieces were checked how.
+captures are in the git-ignored `captures/`. Each section below says which
+pieces were checked how.
 
 - **M1.** Sampled-only textures created with `TextureUsage::UPLOADED` (every
   material, landscape and overlay texture) are placed in shared 64 MiB heaps
@@ -126,7 +126,11 @@ and river systems and a beautiful ocean", then "smoke from the volcano" and
   concentric rings from the two-phase advection. Long mountainside cascades
   are drawn as waterfalls. Some falls on gentle slopes sit under the coarse
   terrain LOD at a distance.
-- **Two GPU driver resets** happened during the first runs; see HANDOFF.md.
+- **Two GPU driver resets** happened during the first runs of the effects
+  shaders. There were two suspects, neither proven: a ray query traced from
+  the particles' vertex shader, and a shadow-ray origin that could become NaN
+  on the waterfall ribbons. Both are gone (particles are shadowed by a
+  heightmap march; ray origins are checked), and every run since was clean.
 
 ## Scene switching (2026-12-04, evening)
 
