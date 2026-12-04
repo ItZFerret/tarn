@@ -200,6 +200,103 @@ included", and "Add wind options to the original panel as well".
   Each landform keeps its layout, whatever the seed. Generated terrain is
   kept in memory only.
 
+## Level of detail without popping (2026-12-04, evening)
+
+At the user's request: "Come up with a solution for tree and grass lod,
+currently trees are heavily noticable pop in same with grass".
+
+- **Trees, rocks and plants:** a level of detail no longer gives way to the
+  next at one distance. Over a band beyond its reach (a fifth of the reach,
+  `LOD_FADE` in crates/tarn_render/src/scene.rs) the instance is drawn with
+  both. A dither threshold, the same for both draws, gives each pixel to one
+  of them, and the pattern moves every frame, so FSR's history blends the
+  two into a cross-fade. The last level (the tree imposters at 1 to 2.5 km,
+  rocks at 420 m and beyond, ferns at 70 m and beyond, all times the
+  instance's scale) dissolves into nothing the same way. Every part of a
+  prop changes over the same band, so a trunk fades out where the imposter
+  that replaces the whole tree fades in. The fade code of each draw goes in
+  a buffer beside the draw list (`g_root3` of `gbuffer.hlsl`).
+- **Grass:** a blade used to appear at full height wherever the thinning
+  with distance let it through. Now it grows out of the ground over the
+  last stretch, and sinks back the other way, so the grass thins out at its
+  30 m edge instead of blades popping.
+- **Checked:** unit tests of the band arithmetic; the shader compile test;
+  four runs one at a time with no fault: the island's start view, and three
+  of the moving tour approaching the glade, where a close-up of the trees in
+  their transition bands shows no stippling. G-buffer time on that frame was
+  1.55 ms with the bands (twice) and 1.94 ms with them turned off. The
+  extra draws in the bands cost nothing measurable; why the frame was faster
+  with them is not understood.
+- **Not checked:** how it looks in motion, by eye. A still image cannot show
+  popping, and the bands could show as shimmer where FSR's history is cut
+  short (fast turns).
+
+## Haze in the land's shadow (2026-12-04, evening)
+
+At the user's request: "Just noticed that the sun glow shows behind
+terrain". With the sun low behind a ridge, a bright halo hung in front of
+the mountains that hid it.
+
+- **Cause:** the aerial perspective volume (the haze between the camera and
+  the scene) let sunlight into the air everywhere except under clouds. The
+  air in the land's shadow scattered the sun toward the eye, and with the
+  sun near the line of sight the forward-scattering haze made a bright glow
+  where only the mountain's dark face should be.
+- **Fix:** shaders/sky/aerial_perspective.hlsl now shades the haze's
+  sunlight by the land too: once per depth slice it marches the heightmap
+  toward the sun (20 steps out to some 4.8 km, soft-edged), skipped above
+  every summit (3500 m; no scene can exceed 3000 m) and well off the land. Light scattered more than once is
+  left unshaded.
+- **Cost:** the Sky pass went from 0.048 ms to 0.124 ms (a first version,
+  marching at every step, cost 0.417 ms).
+- **Checked:** a dawn view reproducing it (camera at -1450, 350, 270
+  looking toward the sun, hour 5.25, clear): before and after are in
+  captures/sun_glow_compare.png (a local capture, not in the repository),
+  and the glow over the shadowed faces is greatly reduced, not gone. The 9 am start view is unchanged (mean difference 0.25 of 255).
+  The test scene, which has no land, runs as before. No fault in any run.
+- **Not checked:** the user's own valley view at hour 5.6, and motion. A
+  soft halo remains right at the ridge line where the sun disk itself
+  shows: probably bloom (not checked with bloom off), and the volume's coarseness (32 x 32 directions)
+  blurs the shadow's edge.
+
+## Screenshots from the viewer (2026-12-04, evening)
+
+At the user's request: "Add a screenshot tool so I can capture raw images
+and save them to a folder in my pictures folder".
+
+- **Built:** `F12`, or the panel's **Screenshot** button, saves the frame
+  without the panel into `Tarn` in the user's Pictures folder (found through
+  Windows, so a OneDrive-redirected one is used), named for the local date
+  and time (apps/viewer/src/screenshots.rs). It saves a PNG of the picture as
+  shown, a raw EXR, or both (`app.screenshot.format`, default both;
+  `app.screenshot.folder` overrides the folder). "Raw" is the frame the tone
+  mapper reads: upscaled, with motion blur and depth of field when they are
+  on, but before bloom and tone mapping; linear Rec. 709 in nits, 32-bit
+  float, with an opaque alpha. A held `F12` takes one; no more are taken
+  while two are still being written. The panel's **Screenshots** section picks the format, shows
+  the folder and the last result, and opens the folder. Files are written on
+  a thread of their own; closing the viewer waits for them.
+- **Fixed on the way:** a debug build of the viewer panicked on the first
+  frame with the panel on (egui asserts that texture changes are marked as
+  handled before they are dropped; the viewer never did). Seen with this
+  change in place; that it happened before it too is inferred from the code,
+  not reproduced. Release builds compile that assertion out.
+- **Checked:** unit tests (format names, file names never reused, the
+  Pictures folder found); three short runs with a capture forced on a chosen
+  frame (a temporary line, removed): the PNG has no panel where the same
+  run's `--screenshot` of the last frame does; the EXR decodes with real HDR
+  values (sky some 3,500 to 5,000 nits, mountains about 800) and alpha 1;
+  `exr` alone writes only the EXR; a capture on the last frame is still
+  written and logged; the Pictures folder the code finds is the
+  OneDrive-redirected one on this machine.
+- **Not checked:** pressing `F12` itself (the key only sets the request the
+  runs forced), the panel's buttons by hand, a save into the real Pictures
+  folder (the runs saved to a scratch folder), HDR10 output (the PNG is
+  converted back to SDR as `--screenshot` does), and frame generation.
+- **Limits:** the EXR is uncompressed in effect (about 16 bytes a pixel, some
+  130 MB at 4K). The frame of a screenshot stalls for the read back from the
+  GPU.
+
 Each milestone below has a **Result** paragraph saying what was built and
 where it departs from the plan. [11 As built](design/11-as-built.md) describes
 the renderer as it actually is, page by page against the design.
@@ -475,8 +572,9 @@ no visible LOD popping.
 - Scatter: about 250,000 trees, 29,000 rocks and 250,000 ferns. Trees and
   rocks have LOD chains (thinned cards, vertex clustering) ending in a baked
   imposter for trees; rays see a simplified level.
-- **LOD switches are visible** as pops when flying fast, and the mid-distance
-  tree level looks thinner than the others.
+- **LOD switches** used to show as pops when flying fast. Since 2026-12-04
+  they dissolve over a band (see "Level of detail without popping" above).
+  The mid-distance tree level still looks thinner than the others.
 
 ### M8 — Water (XL)
 

@@ -119,6 +119,12 @@ vectors and synthesizes one in-between frame inside its own swapchain.
   instanced draw. The vertex shader pulls vertices from bindless buffers.
 - Levels of detail are whole meshes chosen by projected size. A level can
   carry its own material, which is how a tree turns into an imposter card.
+  There is no switch at a single distance: over a band beyond each level's
+  reach (a fifth of it) the instance is drawn with both levels, which split
+  the pixels between them by a dither pattern that moves every frame, and
+  FSR's history blends that into a cross-fade. The last level fades into
+  nothing the same way. Grass blades grow out of the ground as they come
+  within range instead of appearing whole.
 - The G-buffer layout and motion-vector convention match what FSR expects, as
   designed.
 - Textures are uncompressed RGBA8 with full mip chains. All of them are
@@ -161,6 +167,9 @@ resolution with no temporal anti-aliasing.
 - Atmosphere and clouds are as designed in outline (Hillaire's tables; a
   Nubis-style density model, half-resolution march, temporal reconstruction,
   cloud shadow map).
+- The aerial perspective volume shades the haze's sunlight by the land as
+  well as the clouds: a short heightmap march toward the sun per depth slice
+  (multiple scattering stays unshaded).
 - Not built: night sky, a separate volumetric fog with traced light shafts,
   path-traced clouds for the reference, a sky importance map (the sky is
   sampled uniformly by the BSDF, the sun explicitly).

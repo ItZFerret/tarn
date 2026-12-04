@@ -160,6 +160,10 @@ pub(crate) struct GpuScene {
     /// Indices of the instances visible this frame, in draw order.
     visible: Vec<u32>,
     draw_list: Table,
+    /// How far each entry of `visible` has dissolved into the next level
+    /// of detail (see [`lod_draws`]).
+    fades: Vec<u32>,
+    fade_list: Table,
     pub(crate) batches: Vec<DrawBatch>,
 
     meshes_dirty: bool,
@@ -198,6 +202,8 @@ impl GpuScene {
             buckets: Vec::new(),
             visible: Vec::new(),
             draw_list: Table::new("draw list", size_of::<u32>()),
+            fades: Vec::new(),
+            fade_list: Table::new("draw list fades", size_of::<u32>()),
             batches: Vec::new(),
             meshes_dirty: true,
             materials_dirty: true,
@@ -528,7 +534,8 @@ impl GpuScene {
             let reach = items
                 .iter()
                 .map(|item| match self.meshes[item.mesh as usize].lods.last() {
-                    Some((_, reach)) => reach * item.scale,
+                    // The last level dissolves over a band beyond its reach.
+                    Some((_, reach)) => reach * item.scale * (1.0 + LOD_FADE),
                     None => f32::INFINITY,
                 })
                 .fold(0.0, f32::max);
@@ -561,6 +568,7 @@ impl GpuScene {
         self.buckets.resize_with(self.meshes.len(), Default::default);
         for bucket in self.buckets.iter_mut().flatten() {
             bucket.instances.clear();
+            bucket.fades.clear();
             bucket.distance = f32::MAX;
         }
         for cell in &self.cells {
@@ -576,28 +584,29 @@ impl GpuScene {
                 }
                 let distance = item.center.distance(camera);
                 let lods = &self.meshes[item.mesh as usize].lods;
-                let mesh = if lods.is_empty() {
-                    item.mesh
+                let draws = if lods.is_empty() {
+                    [Some((item.mesh, FADE_NONE)), None]
                 } else {
                     // Larger copies keep their detail to proportionally
                     // greater distances.
-                    match lods.iter().find(|(_, reach)| distance < reach * item.scale) {
-                        Some((mesh, _)) => mesh.0,
-                        None => continue,
-                    }
+                    lod_draws(lods, item.scale, distance)
                 };
-                let double_sided = match self.meshes[mesh as usize].material {
-                    Some(material) => self.materials[material.0 as usize].double_sided,
-                    None => item.double_sided,
-                };
-                let bucket = &mut self.buckets[mesh as usize][usize::from(double_sided)];
-                bucket.instances.push(item.instance);
-                bucket.distance = bucket.distance.min((distance - item.radius).max(0.0));
+                for (mesh, fade) in draws.into_iter().flatten() {
+                    let double_sided = match self.meshes[mesh as usize].material {
+                        Some(material) => self.materials[material.0 as usize].double_sided,
+                        None => item.double_sided,
+                    };
+                    let bucket = &mut self.buckets[mesh as usize][usize::from(double_sided)];
+                    bucket.instances.push(item.instance);
+                    bucket.fades.push(fade);
+                    bucket.distance = bucket.distance.min((distance - item.radius).max(0.0));
+                }
             }
         }
 
         self.batches.clear();
         self.visible.clear();
+        self.fades.clear();
         for (mesh, sides) in self.buckets.iter().enumerate() {
             for (side, bucket) in sides.iter().enumerate() {
                 if bucket.instances.is_empty() {
@@ -611,11 +620,13 @@ impl GpuScene {
                     distance: bucket.distance,
                 });
                 self.visible.extend_from_slice(&bucket.instances);
+                self.fades.extend_from_slice(&bucket.fades);
             }
         }
         self.batches.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         if !self.visible.is_empty() {
             self.draw_list.upload(device, bytemuck::cast_slice(&self.visible))?;
+            self.fade_list.upload(device, bytemuck::cast_slice(&self.fades))?;
         }
         Ok(())
     }
@@ -661,6 +672,64 @@ impl GpuScene {
     pub(crate) fn draw_list(&self, device: &Device) -> u32 {
         self.draw_list.srv(device)
     }
+
+    /// Bindless index of the buffer, parallel to the draw list, of how far
+    /// each draw has dissolved (see [`lod_draws`]). Only meaningful while
+    /// `batches` is not empty.
+    pub(crate) fn fade_list(&self, device: &Device) -> u32 {
+        self.fade_list.srv(device)
+    }
+}
+
+/// Width of the band beyond each level of detail's reach, as a share of the
+/// reach, over which the level dissolves into the next one (or, for the
+/// last, into nothing). Both are drawn in the band, the outgoing one keeping
+/// the pixels the incoming one leaves out by a dither pattern that changes
+/// every frame, which the upscaler's temporal accumulation turns into a
+/// smooth blend instead of a sudden switch.
+pub(crate) const LOD_FADE: f32 = 0.2;
+
+/// Fade code of a draw that is fully there. Otherwise the low eight bits
+/// hold how far through its band the instance is (1 to 254 of 255), and
+/// [`FADE_OUT`] says whether this is the level going (which keeps the
+/// pixels at or above that threshold) or the one coming (below it). Read by
+/// `shaders/geometry/gbuffer.hlsl`.
+pub(crate) const FADE_NONE: u32 = 0;
+pub(crate) const FADE_OUT: u32 = 0x100;
+
+fn fade_code(t: f32, out: bool) -> u32 {
+    let level = (t * 255.0).round().clamp(1.0, 254.0) as u32;
+    level | if out { FADE_OUT } else { 0 }
+}
+
+/// The meshes to draw an instance placed at `scale` with, `distance`
+/// meters from the camera, given its levels of detail (nearest first, with
+/// the distance each reaches at scale one), and each one's fade code: one
+/// level, two dissolving into each other in the band beyond a level's
+/// reach, or none beyond the last level's band.
+fn lod_draws(lods: &[(MeshId, f32)], scale: f32, distance: f32) -> [Option<(u32, u32)>; 2] {
+    let mut draws = [None, None];
+    let mut count = 0;
+    let mut previous = 0.0;
+    for &(mesh, reach) in lods {
+        let reach = reach * scale;
+        if distance >= previous && distance < reach * (1.0 + LOD_FADE) {
+            let fade = if distance >= reach {
+                fade_code((distance - reach) / (reach * LOD_FADE), true)
+            } else if distance < previous * (1.0 + LOD_FADE) {
+                fade_code((distance - previous) / (previous * LOD_FADE), false)
+            } else {
+                FADE_NONE
+            };
+            draws[count] = Some((mesh.0, fade));
+            count += 1;
+            if count == draws.len() {
+                break;
+            }
+        }
+        previous = reach;
+    }
+    draws
 }
 
 /// One live instance, as the culling pass sees it.
@@ -694,13 +763,15 @@ struct DrawCell {
 /// The visible instances that will be drawn with one mesh.
 struct Bucket {
     instances: Vec<u32>,
+    /// Each instance's fade code (see [`lod_draws`]).
+    fades: Vec<u32>,
     /// Distance from the camera to the nearest of them.
     distance: f32,
 }
 
 impl Default for Bucket {
     fn default() -> Self {
-        Self { instances: Vec::new(), distance: f32::MAX }
+        Self { instances: Vec::new(), fades: Vec::new(), distance: f32::MAX }
     }
 }
 
@@ -710,4 +781,46 @@ fn frustum_planes(view_proj: &Mat4) -> [Vec4; 5] {
     let (x, y, z, w) = (view_proj.row(0), view_proj.row(1), view_proj.row(2), view_proj.row(3));
     // Depth is reversed: the near plane is where clip z equals clip w.
     [w + x, w - x, w + y, w - y, w - z].map(|plane| plane / plane.truncate().length())
+}
+
+#[cfg(test)]
+mod lod_tests {
+    use super::*;
+
+    const LODS: [(MeshId, f32); 3] = [(MeshId(1), 10.0), (MeshId(2), 50.0), (MeshId(3), 1000.0)];
+
+    fn draws(distance: f32) -> Vec<(u32, u32)> {
+        lod_draws(&LODS, 1.0, distance).into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn levels_are_whole_away_from_the_bands() {
+        assert_eq!(draws(5.0), [(1, FADE_NONE)]);
+        assert_eq!(draws(30.0), [(2, FADE_NONE)]);
+        assert_eq!(draws(500.0), [(3, FADE_NONE)]);
+        assert!(draws(1300.0).is_empty());
+    }
+
+    #[test]
+    fn levels_dissolve_into_each_other_beyond_their_reach() {
+        // A quarter of the way through the band beyond 10 m: the first
+        // level going, the second coming, at the same threshold.
+        let both = draws(10.5);
+        assert_eq!(both.len(), 2);
+        let (going, coming) = (both[0], both[1]);
+        assert_eq!((going.0, coming.0), (1, 2));
+        assert_eq!(going.1 & 0xff, coming.1 & 0xff);
+        assert_eq!(going.1 & FADE_OUT, FADE_OUT);
+        assert_eq!(coming.1 & FADE_OUT, 0);
+        assert_eq!(going.1 & 0xff, 64);
+        // The last level fades out alone.
+        let last = draws(1100.0);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].1, FADE_OUT | 128);
+    }
+
+    #[test]
+    fn larger_copies_keep_their_detail_farther() {
+        assert_eq!(lod_draws(&LODS, 2.0, 15.0), [Some((1, FADE_NONE)), None]);
+    }
 }

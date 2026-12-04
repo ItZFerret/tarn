@@ -43,6 +43,7 @@ Keys:
   K L                      An hour earlier / later
   M                        A month later (the seasons)
   J                        Next kind of weather
+  F12                      Screenshot, without the panel, into Pictures\\Tarn
   Esc                      Quit
 ";
 

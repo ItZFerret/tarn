@@ -1,6 +1,6 @@
 //! The overlay panel (Tab shows and hides it): the scene, frame timings, the
-//! camera's speed, the time of day, season, weather and wind, and the main
-//! render settings; and the terrain generator's window. Laid out with egui
+//! camera's speed, the time of day, season, weather and wind, the main
+//! render settings and screenshots; and the terrain generator's window. Laid out with egui
 //! and drawn by the renderer over the frame ([`Renderer::render_overlay`]).
 
 use tarn::egui::{self, ClippedPrimitive, TexturesDelta};
@@ -11,6 +11,7 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::generator::Recipe;
+use crate::screenshots::{self, Screenshots};
 
 /// The scenes the panel offers: `app.scene` names and how the list shows
 /// them.
@@ -48,6 +49,10 @@ pub(crate) struct Panel<'a> {
     pub(crate) timings: &'a [GpuTiming],
     /// Whether the output is HDR10.
     pub(crate) hdr: bool,
+    /// Where screenshots go; the panel's button asks for one.
+    pub(crate) screenshots: &'a mut Screenshots,
+    /// What a screenshot saves.
+    pub(crate) screenshot_format: &'a mut screenshots::Format,
 }
 
 /// What egui produced for one frame, ready for [`Renderer::render_overlay`].
@@ -55,6 +60,15 @@ pub(crate) struct OverlayFrame {
     pub(crate) primitives: Vec<ClippedPrimitive>,
     pub(crate) textures: TexturesDelta,
     pub(crate) pixels_per_point: f32,
+}
+
+impl Drop for OverlayFrame {
+    /// egui insists (in debug builds) that texture changes are marked as
+    /// handled before they are dropped; by now the renderer has applied
+    /// them, or the frame they belonged to was abandoned.
+    fn drop(&mut self) {
+        self.textures.clear();
+    }
 }
 
 /// The panel's egui state.
@@ -171,9 +185,17 @@ fn contents(
             ui.label("Loading…");
         }
     });
-    if ui.button("Terrain generator…").clicked() {
-        *generator_open = !*generator_open;
-    }
+    ui.horizontal(|ui| {
+        if ui.button("Terrain generator…").clicked() {
+            *generator_open = !*generator_open;
+        }
+        if ui.button("Screenshot (F12)").clicked() {
+            panel.screenshots.request();
+        }
+        if panel.screenshots.busy() {
+            ui.spinner();
+        }
+    });
     egui::CollapsingHeader::new("GPU time (ms)").show(ui, |ui| {
         egui::Grid::new("timings").num_columns(2).striped(true).show(ui, |ui| {
             for timing in panel.timings.iter().filter(|timing| timing.depth == 0) {
@@ -183,6 +205,8 @@ fn contents(
             }
         });
     });
+
+    egui::CollapsingHeader::new("Screenshots").show(ui, |ui| screenshot_settings(ui, panel));
 
     egui::CollapsingHeader::new("Camera").show(ui, |ui| {
         ui.add(
@@ -289,6 +313,25 @@ fn contents(
 }
 
 /// The wind: the weather's, or set by hand.
+fn screenshot_settings(ui: &mut egui::Ui, panel: &mut Panel<'_>) {
+    let format = &mut *panel.screenshot_format;
+    egui::ComboBox::from_label("saves").selected_text(format.label()).show_ui(ui, |ui| {
+        for choice in screenshots::Format::ALL {
+            ui.selectable_value(format, choice, choice.label());
+        }
+    });
+    if format.exr() {
+        ui.weak("Raw: linear HDR in nits, before bloom and tone mapping (motion blur and depth of field included).");
+    }
+    ui.weak(format!("Into {}", panel.screenshots.folder().display()));
+    if ui.button("Open folder").clicked() {
+        panel.screenshots.open_folder();
+    }
+    if let Some(status) = &panel.screenshots.status {
+        ui.label(status);
+    }
+}
+
 fn wind(ui: &mut egui::Ui, climate: &mut Climate) {
     let mut by_hand = climate.wind_override.is_some();
     ui.checkbox(&mut by_hand, "Set the wind by hand");

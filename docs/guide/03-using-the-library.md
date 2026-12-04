@@ -100,7 +100,9 @@ the model. Make your own `props::Detail` for other kinds of object.
 ### Levels of detail by hand
 
 `add_lod_mesh` uploads a simpler version of a mesh and `set_mesh_lods(mesh,
-&[(lod, distance), ...])` tells the renderer when to switch to it.
+&[(lod, distance), ...])` tells the renderer when to switch to it. The
+switch is not sudden: over a band a fifth as long as the distance beyond it,
+the two levels dissolve into each other (and the last into nothing).
 `set_mesh_material` lets a level use a different material from the instance,
 which is how an imposter replaces a tree. `tarn::asset::simplify`,
 `thin_cards` and `bake_imposter` make the simpler versions.

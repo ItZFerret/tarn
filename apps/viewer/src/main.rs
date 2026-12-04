@@ -19,6 +19,7 @@ mod generator;
 mod options;
 mod overlay;
 mod scenes;
+mod screenshots;
 mod tour;
 
 use std::error::Error;
@@ -43,6 +44,7 @@ use generator::{Generated, Generation, Recipe, RecipeVars};
 use options::Options;
 use overlay::{Overlay, Panel};
 use scenes::Scene;
+use screenshots::Screenshots;
 
 /// Handles to the viewer's own console variables.
 struct Settings {
@@ -105,6 +107,8 @@ struct Settings {
     antilag: CVar<bool>,
     pacing_log: CVar<bool>,
     pacing_warmup: CVar<f32>,
+    screenshot_format: CVar<String>,
+    screenshot_folder: CVar<String>,
 }
 
 impl Settings {
@@ -293,6 +297,19 @@ impl Settings {
                 0.5,
                 "Motion blur: fraction of the frame the shutter is open (0 = off)",
             ),
+            screenshot_format: cvars.register(
+                "app.screenshot.format",
+                "both".to_string(),
+                concat!(
+                    "What F12 saves: png (the picture as shown) | exr (raw: linear HDR in nits, ",
+                    "before bloom and tone mapping) | both"
+                ),
+            ),
+            screenshot_folder: cvars.register(
+                "app.screenshot.folder",
+                String::new(),
+                "Where F12 saves screenshots (empty = a Tarn folder in your Pictures)",
+            ),
             overlay: cvars.register(
                 "app.overlay",
                 true,
@@ -412,6 +429,8 @@ struct Viewer {
     anti_lag_frame: Option<u64>,
     /// Presentation pacing measurements (`app.pacing_log`), once warmed up.
     pacing: Option<tarn::PacingLog>,
+    /// Screenshots taken with F12 or the panel.
+    screenshots: Screenshots,
     /// The first error raised inside an event callback, reported after the
     /// loop ends (event callbacks cannot return errors themselves).
     failure: Option<Box<dyn Error>>,
@@ -728,6 +747,7 @@ impl Viewer {
             renderer.drop_into_water(ahead, 0.4, 0.1);
         }
         let view = View { camera: self.camera, time, delta_time: delta };
+        self.screenshots.update();
         // The panel is laid out before rendering so that what it changes
         // shows this frame, and drawn over the result.
         let overlay_frame = match &mut self.overlay {
@@ -737,6 +757,9 @@ impl Viewer {
                 let shown = self.pending_scene.clone().unwrap_or_else(|| current.clone());
                 let mut scene_name = shown.clone();
                 let mut generate = false;
+                let mut screenshot_format =
+                    screenshots::Format::parse(&self.cvars.get(self.settings.screenshot_format))
+                        .unwrap_or(screenshots::Format::Both);
                 let mut panel = Panel {
                     scene: &mut scene_name,
                     loading: self.pending_scene.is_some(),
@@ -763,9 +786,12 @@ impl Viewer {
                     frame_ms: self.frame_ms,
                     timings: device.gpu_timings(),
                     hdr: swapchain.is_hdr(),
+                    screenshots: &mut self.screenshots,
+                    screenshot_format: &mut screenshot_format,
                 };
                 let frame = overlay.run(window, &mut panel);
                 self.cvars.set(self.settings.time_speed, time_speed);
+                self.cvars.set(self.settings.screenshot_format, screenshot_format.name().to_owned());
                 // A scene picked from the list; a freshly generated one
                 // reloads even if a generated scene is showing.
                 if scene_name != shown {
@@ -784,9 +810,12 @@ impl Viewer {
             None => None,
         };
         renderer.render(device, &view, swapchain.current())?;
+        // A screenshot leaves the panel out: this one frame is drawn without
+        // it (egui's texture changes still go through).
+        let shooting = std::mem::take(&mut self.screenshots.requested);
         if let Some(frame) = &overlay_frame {
-            let (primitives, textures, scale) =
-                (&frame.primitives, &frame.textures, frame.pixels_per_point);
+            let primitives: &[_] = if shooting { &[] } else { &frame.primitives };
+            let (textures, scale) = (&frame.textures, frame.pixels_per_point);
             match generator {
                 // With frame generation the panel goes into a layer of its
                 // own, which the swapchain blends over every frame it shows
@@ -806,6 +835,37 @@ impl Viewer {
             generator.prepare(device, frame.as_ref())?;
         }
 
+        if shooting {
+            let format =
+                screenshots::Format::parse(&self.cvars.get(self.settings.screenshot_format))
+                    .unwrap_or(screenshots::Format::Both);
+            let png = if format.png() {
+                let (width, height) = swapchain.size();
+                let mut pixels = device.read_texture(swapchain.current())?;
+                if swapchain.is_hdr() {
+                    hdr10_to_srgb(&mut pixels, renderer.settings.hdr.paper_white);
+                }
+                Some((width, height, pixels))
+            } else {
+                None
+            };
+            // The raw frame: the HDR image the tone mapper read.
+            let exr = match renderer.hdr_frame() {
+                Some((hdr, to_nits)) if format.exr() => {
+                    let desc = device.texture_desc(hdr);
+                    let (width, height, texture_format) = (desc.width, desc.height, desc.format);
+                    if texture_format == Format::Rgba16Float {
+                        Some((width, height, device.read_texture(hdr)?, to_nits))
+                    } else {
+                        warn!(?texture_format, "the HDR frame is not RGBA16F; no EXR saved");
+                        None
+                    }
+                }
+                _ => None,
+            };
+            self.screenshots.save(screenshots::Captured { png, exr });
+        }
+
         self.frames += 1;
         let last_frame = self.options.frames.is_some_and(|limit| self.frames >= limit)
             || self.options.exit_after.is_some_and(|limit| self.started.elapsed() >= limit);
@@ -815,7 +875,7 @@ impl Viewer {
                 Some((hdr, to_nits)) if is_exr => {
                     let (width, height) = swapchain.size();
                     let pixels = device.read_texture(hdr)?;
-                    save_exr(path, width, height, &pixels, to_nits)?;
+                    save_exr(path, width, height, &pixels, to_nits, false)?;
                 }
                 _ => {
                     let (width, height) = swapchain.size();
@@ -963,6 +1023,7 @@ impl Viewer {
     }
 
     fn shut_down(&mut self) {
+        self.screenshots.finish();
         if let Some(graphics) = self.graphics.take() {
             drop(self.release(graphics));
         }
@@ -1118,6 +1179,7 @@ impl ApplicationHandler for Viewer {
                     KeyCode::F7 => settings.debug_view = DebugView::SunVisibility,
                     KeyCode::F8 => settings.debug_view = DebugView::IndirectDiffuse,
                     KeyCode::F9 => settings.debug_view = DebugView::IndirectSpecular,
+                    KeyCode::F12 if !event.repeat => self.screenshots.request(),
                     KeyCode::KeyP => {
                         settings.lighting = match settings.lighting {
                             LightingMode::Hybrid => LightingMode::PathTraced,
@@ -1310,13 +1372,16 @@ fn debug_view_from_index(index: i32) -> DebugView {
     }
 }
 
-/// Saves 16-bit float RGBA pixels as an OpenEXR file, in nits.
+/// Saves half-float RGBA `pixels` as a 32-bit float EXR, color scaled to
+/// nits by `to_nits`. The renderer keeps its own data in alpha; `opaque`
+/// writes 1 there instead, as image editors expect of a picture.
 fn save_exr(
     path: &Path,
     width: u32,
     height: u32,
     pixels: &[u8],
     to_nits: f32,
+    opaque: bool,
 ) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -1328,8 +1393,12 @@ fn save_exr(
         .enumerate()
         .map(|(index, bytes)| {
             let value = half_to_f32(u16::from_le_bytes(*bytes));
-            // Color is scaled to nits; alpha stays as it is.
-            if index % 4 == 3 { value } else { value * to_nits }
+            // Color is scaled to nits; alpha stays as it is unless opaque.
+            match index % 4 {
+                3 if opaque => 1.0,
+                3 => value,
+                _ => value * to_nits,
+            }
         })
         .collect();
     let image = image::Rgba32FImage::from_raw(width, height, values)
@@ -1444,6 +1513,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     controls.speed = cvars.get(settings.camera_speed);
     controls.boost = cvars.get(settings.camera_boost);
     let recipe = settings.recipe.recipe(&cvars);
+    let screenshots = Screenshots::new(&cvars.get(settings.screenshot_folder));
     let event_loop = EventLoop::new()?;
     let mut viewer = Viewer {
         cvars,
@@ -1466,6 +1536,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         last_title_update: Instant::now(),
         anti_lag_frame: None,
         pacing: None,
+        screenshots,
         failure: None,
     };
     event_loop.run_app(&mut viewer)?;

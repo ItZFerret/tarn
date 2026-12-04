@@ -130,11 +130,20 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
     float ground;
     float amount = grass_amount(xz, ground_normal, ground);
     // (Thin grass is shorter rather than much sparser.)
-    if (r3 >= sqrt(amount) * keep)
+    float threshold = sqrt(amount) * keep;
+    if (r3 >= threshold)
+        return degenerate();
+    // A blade does not pop up whole where it starts to be drawn: it grows
+    // out of the ground as the camera nears (or the grass thickens), and
+    // sinks back into it the other way.
+    float grown = smoothstep(0.0, 0.12, threshold - r3);
+    // Too small to see, and a blade of no height has no direction to
+    // shade with (a NaN normal would reach the traced rays).
+    if (grown < 0.05)
         return degenerate();
 
-    float height = lerp(0.14, 0.5, r4 * r4) * (0.55 + 0.45 * amount);
-    float width = 0.02 * (0.7 + 0.6 * r5) / sqrt(max(keep, 0.12));
+    float height = lerp(0.14, 0.5, r4 * r4) * (0.55 + 0.45 * amount) * grown;
+    float width = 0.02 * (0.7 + 0.6 * r5) / sqrt(max(keep, 0.12)) * lerp(0.4, 1.0, grown);
     float angle = r6 * TAU;
     float3 side = float3(cos(angle), 0.0, sin(angle));
     float3 facing = float3(-side.z, 0.0, side.x);

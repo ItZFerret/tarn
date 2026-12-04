@@ -4,6 +4,9 @@
 // instance indices), g_root1 = offset of this draw's first entry in it,
 // g_root2 = index of the mesh to draw. (An instance records a mesh too, but
 // that is the one rays see; the draw may use another level of detail.)
+// g_root3 = bindless index of the fade list: for each draw list entry, how
+// far that instance has dissolved from one level of detail into the next
+// (`lod_draws` in crates/tarn_render/src/scene.rs).
 #define MATERIAL_IMPLICIT_LOD 1
 #include "core/material.hlsl"
 #include "geometry/gbuffer_output.hlsl"
@@ -18,11 +21,30 @@ struct VsOut
     float4 clip : CLIP;
     float4 prev_clip : PREVCLIP;
     nointerpolation uint material : MATERIAL;
+    nointerpolation uint fade : FADE;
 };
+
+// Whether a pixel of a draw that is dissolving between levels of detail
+// belongs to the other level. The level going keeps the pixels at or above
+// the threshold, the one coming those below, so between them each pixel is
+// drawn once. The pattern moves every frame: the upscaler's history blends
+// it into a smooth cross-fade.
+bool dissolved(float2 pixel, uint fade)
+{
+    if (fade == 0u)
+        return false;
+    float threshold = float(fade & 0xffu) / 255.0;
+    // Interleaved gradient noise, shifted each frame.
+    float2 p = pixel + 5.588238 * float(g_frame.frame_index % 64u);
+    float noise = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+    bool going = (fade & 0x100u) != 0u;
+    return going ? noise < threshold : noise >= threshold;
+}
 
 VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
 {
     StructuredBuffer<uint> draw_list = ResourceDescriptorHeap[g_root0];
+    StructuredBuffer<uint> fade_list = ResourceDescriptorHeap[g_root3];
     InstanceInfo instance = load_instance(draw_list[g_root1 + instance_id]);
     MeshInfo mesh = load_mesh(g_root2);
     Vertex vertex = load_vertex(mesh, vertex_id);
@@ -33,6 +55,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
     output.normal = transform_direction(instance.world0, instance.world1, instance.world2, vertex.normal);
     output.tangent = float4(transform_direction(instance.world0, instance.world1, instance.world2, vertex.tangent.xyz), vertex.tangent.w);
     output.uv = vertex.uv;
+    output.fade = fade_list[g_root1 + instance_id];
     output.material = mesh.material != 0xffffffffu ? mesh.material : instance.material;
     // Plants move in the wind. (Rays see them standing still, which only
     // shows as their shadows not quite following.)
@@ -52,6 +75,8 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
 
 GBufferOutput ps_main(VsOut input, bool front_face : SV_IsFrontFace)
 {
+    if (dissolved(input.position.xy, input.fade))
+        discard;
     MaterialInfo material = load_material(input.material);
     float3 normal = normalize(input.normal) * (front_face ? 1.0 : -1.0);
     // Screen-space derivatives give the true (unsmoothed) surface normal.

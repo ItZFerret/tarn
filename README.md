@@ -53,6 +53,7 @@ peaks, with the sun climbing as it goes.
 | `F1` – `F9` | Final image, then debug views: albedo, normals, roughness, depth, motion, sun shadow, indirect diffuse, indirect specular |
 | `[` `]` | Darker / brighter |
 | `X` | Automatic exposure on / off |
+| `F12` | Screenshot (PNG and raw HDR EXR, without the panel) into `Pictures\Tarn` |
 | `Esc` | Quit |
 
 Things to try:

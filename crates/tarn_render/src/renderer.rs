@@ -1206,6 +1206,7 @@ impl Renderer {
         );
         {
             let draw_list = self.scene.draw_list(device);
+            let fade_list = self.scene.fade_list(device);
             for batch in &self.scene.batches {
                 let mesh = &self.scene.meshes[batch.mesh.0 as usize];
                 device.bind_pipeline(self.pipelines.get(if batch.double_sided {
@@ -1213,7 +1214,7 @@ impl Renderer {
                 } else {
                     self.gbuffer
                 }));
-                device.set_root_constants(&[draw_list, batch.first, batch.mesh.0]);
+                device.set_root_constants(&[draw_list, batch.first, batch.mesh.0, fade_list]);
                 device.bind_index_buffer(mesh.indices);
                 device.draw_indexed(mesh.index_count, 0, batch.count);
             }
