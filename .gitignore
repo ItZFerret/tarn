@@ -1,0 +1,13 @@
+# Build output
+/target/
+
+# Downloaded third-party binaries (fetched by `cargo xtask fetch`)
+/third_party/
+
+# Machine-specific settings (see local.env.example)
+/local.env
+
+# Generated caches and captures
+/assets/cache/
+/captures/
+*.pso-cache

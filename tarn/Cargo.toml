@@ -1,0 +1,17 @@
+[package]
+name = "tarn"
+description = "Tarn: a real-time renderer for natural landscapes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tarn_core.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Enables Tracy profiling instrumentation.
+tracy = ["tarn_core/tracy"]

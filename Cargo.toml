@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["tarn", "crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+# Workspace crates. The other crates under crates/ are added here when something
+# first depends on them; the allowed layering is in docs/design/01-architecture.md.
+tarn_core = { path = "crates/tarn_core" }
+tarn = { path = "tarn" }
+
+# Third-party crates.
+glam = "0.34"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracy-client = "0.19"
+winit = "0.30"
+sha2 = "0.10"
+
+[workspace.lints.rust]
+# Every public item must be documented. This is the "fully documented" rule, enforced.
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+
+[profile.dev]
+# Keep our own code debuggable but make dependencies fast.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

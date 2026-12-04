@@ -1,0 +1,21 @@
+[package]
+name = "tarn_core"
+description = "Foundation types for the Tarn renderer: math, errors, logging, profiling, cvars, handles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Enables Tracy instrumentation. Off by default so normal builds need no C++ toolchain.
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracy-client = { workspace = true, optional = true }
+
+[lints]
+workspace = true

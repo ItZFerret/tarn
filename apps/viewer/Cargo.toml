@@ -1,0 +1,19 @@
+[package]
+name = "viewer"
+description = "Interactive sandbox for the Tarn renderer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Enables Tracy profiling instrumentation throughout the renderer.
+tracy = ["tarn/tracy"]
+
+[dependencies]
+tarn.workspace = true
+tracing.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true
