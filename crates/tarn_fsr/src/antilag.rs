@@ -153,7 +153,8 @@ impl Drop for Shared {
     }
 }
 
-/// AMD Anti-Lag 2 for one device: see the [module documentation](self).
+/// AMD Anti-Lag 2 for one device. How and when to call it is described at
+/// the top of `crates/tarn_fsr/src/antilag.rs`.
 pub struct AntiLag {
     shared: Arc<Shared>,
     /// The mode and frame-rate limit last sent to the driver.

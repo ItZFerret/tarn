@@ -43,8 +43,9 @@ The sun rises from 9° to 42° over the flight and drops back at the end.
 | `Shift` | Ten times faster (the island is 8 km across) |
 | `Ctrl` | Five times slower |
 
-The camera is not stopped by the ground or the water. Under water is not
-supported and looks wrong.
+The camera is not stopped by the ground or the water. Below the surface you
+see the water from underneath: the sky through Snell's window, and light
+fading with depth.
 
 To start somewhere specific, give a position and a point to look at, in
 meters (`x` east, `y` up, `z` south, the island's center at the origin):
@@ -65,10 +66,21 @@ river's source near `(1619, -722)`.
 | --- | --- | --- |
 | Hybrid | `hybrid` | The default. Rasterized surfaces; traced sun shadows; one traced bounce of diffuse and specular light; denoised |
 | Path traced | `pathtraced` | The same, but each traced ray carries on for `r.pathtraced.bounces` surfaces (default 3). Costs about a third more tracing time |
-| Reference | `reference` | A progressive path tracer with no shortcuts. Noisy at first; hold the camera still and it converges. **Water and the guided flight's motion do not suit it:** press `T` first, and expect no ocean, river or lake |
+| Reference | `reference` | A progressive path tracer with no shortcuts, water and clouds included. Noisy at first; hold the camera still and it converges. The guided flight's motion does not suit it: press `T` first |
 
 Outdoors under one sun the hybrid and path-traced modes look almost the same.
 That is expected: the first bounce carries nearly all the light.
+
+To see the real-time image and the reference side by side, set `r.compare`
+(or tick "Compare with reference" in the panel): the right half of the screen
+becomes the reference path tracer at the same camera, converging while the
+camera holds still. `r.reference.clouds=false` composites the real-time
+clouds into the reference instead of path tracing them, which converges several
+times faster under heavy cloud.
+
+`r.checkerboard` traces only half the pixels each frame, alternating, and
+fills in the rest from their neighbors: about a fifth less tracing time for a
+slightly softer image. The low preset turns it on.
 
 `N` turns the denoiser off so you can see the raw one-sample-per-pixel
 signal. `F7`, `F8` and `F9` show the denoised sun shadow, indirect diffuse and
@@ -108,27 +120,38 @@ shown". `G` pauses and resumes generation.
   ghosting or uneven pacing, that is worth reporting; `G` gives you an
   immediate comparison.
 
-## Time of day and weather
+## Time of day, seasons and weather
 
-These apply when you are flying yourself (the guided flight sets the sun's
-height on its own).
+These apply when you are flying yourself (the guided flight sets the hour on
+its own). The settings panel (`Tab`) has sliders for all of them.
 
 | Setting | Default | Try |
 | --- | --- | --- |
-| `sun.elevation` | 38 | `6` for a low golden sun, `75` for midday |
-| `sun.azimuth` | 135 | `250` to light the island from the sea side |
-| `clouds.coverage` | 0.42 | `0.1` for a clear day, `0.75` for overcast |
-| `sky.haze` | 1.5 | `1` for crisp air, `4` for a hazy day |
-| `ocean.wind` | 9 | `3` for a calm sea, `16` for a rough one |
-| `ocean.wind_direction` | 60 | Any compass bearing in degrees |
+| `time.hour` | 9 | `6` for sunrise, `19.5` for dusk, `23` for the moon and stars |
+| `time.speed` | 0 | `0.5` for half an hour per second |
+| `time.day` | 174 | Day of the year: `20` for winter snow, `290` for autumn colours |
+| `world.latitude` | 47 | `0` for a tropical sun overhead, `65` for long low days |
+| `weather` | `fair` | `clear`, `cloudy`, `overcast`, `foggy`, `rain`, `storm`, `snow` |
+| `weather.auto` | 0 | `60` to let the weather change by itself about once a minute |
 | `ocean.choppiness` | 1 | `0` for rounded swell |
 
+`K` and `L` move the clock an hour back or forward, `M` jumps a month ahead,
+and `J` steps to the next weather, changing over a few seconds.
+
 ```powershell
-cargo xtask run --release -- --set app.tour=false --set sun.elevation=6 --set clouds.coverage=0.6 --set ocean.wind=14
+cargo xtask run --release -- --set app.tour=false --set time.hour=19.5 --set weather=storm
 ```
 
 `[` and `]` make the image darker or brighter, and `X` switches automatic
 exposure off and on.
+
+## Ripples
+
+`R` throws a stone into the water ten meters ahead of the camera, and
+`water.stones` throws one every so many seconds. The rings spread through a
+128 m window of water that follows the camera. They show best at a low angle
+over open water; in clear shallow water, looking down, the caustics on the
+bed outshine them.
 
 ## Screenshots
 
@@ -161,7 +184,9 @@ viewer runs and the image updates.
 
 - Trees and rocks switch level of detail abruptly; flying fast makes it
   visible.
-- The foreground is textured ground with ferns but no grass blades.
+- Under overcast skies the real-time clouds' undersides are lighter and
+  greyer than the path-traced ones in the reference (`r.compare` shows it).
+- Stone ripples are faint in clear, shallow water.
 - From high up, the largest ocean waves can be seen to repeat.
 - A few scanned boulders are a warmer colour than the ground they sit on.
 - Snow only appears on the highest peaks.

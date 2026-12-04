@@ -79,7 +79,8 @@ struct FrameConstants
     uint inland_water_level; // Texture2D<float>, rivers' and lakes' surface elevation (m), or INVALID_INDEX; see water/underwater.hlsl
     uint light_buffer; // StructuredBuffer<LocalLight>, or INVALID_INDEX; see lighting/lights.hlsl
     uint light_count;
-    uint _pad_frame;
+    uint ripple_heights;  // Texture2D<float>, interactive ripple heights (m); see water/ripples.hlsl
+    float4 ripple_window; // xy = world xz of the ripple window's lowest corner, z = its width (m), w = cells across
 };
 
 ConstantBuffer<FrameConstants> g_frame : register(b1);

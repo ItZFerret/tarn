@@ -17,6 +17,10 @@ bitflags! {
         const RENDER_TARGET = 1 << 2;
         /// Usable as a depth target.
         const DEPTH = 1 << 3;
+        /// Every mip is written by [`Device::upload_texture`](crate::Device::upload_texture)
+        /// before the texture is first read. With only `SAMPLED` besides, the
+        /// device may place it in shared heaps whose memory is not zeroed.
+        const UPLOADED = 1 << 4;
     }
 }
 

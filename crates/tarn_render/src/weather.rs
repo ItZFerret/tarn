@@ -75,7 +75,7 @@ impl WeatherPasses {
         pipelines: &Pipelines,
         [depth, color]: [Handle<Texture>; 2],
     ) -> Result<()> {
-        let scope = device.begin_scope("Rain and snow");
+        // (Timed as a pass of the render graph.)
         device.read_textures(&[depth]);
         device.write_textures(&[color]);
         device.set_pass_constants(&Pass {
@@ -87,7 +87,6 @@ impl WeatherPasses {
         let desc = device.texture_desc(color);
         let (width, height) = (desc.width, desc.height);
         device.dispatch_2d(pipelines.get(self.precipitation), width, height, 8);
-        device.end_scope(scope);
         Ok(())
     }
 

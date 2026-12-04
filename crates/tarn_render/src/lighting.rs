@@ -45,6 +45,9 @@ impl Renderer {
         #[cfg(not(feature = "radiance-cache"))]
         let cache = TraceCache::disabled();
         self.trace_pass(device, &cache)?;
+        if self.settings.checkerboard {
+            self.checkerboard_fill_pass(device)?;
+        }
         #[cfg(feature = "radiance-cache")]
         if cache.enabled()
             && let Err(error) = self.radiance_cache_passes(device, frame, &cache)
@@ -83,7 +86,8 @@ impl Renderer {
             has_history: u32,
             bounces: u32,
             cache_handovers: [u32; 2],
-            _pad: [u32; 3],
+            checkerboard: u32,
+            _pad: [u32; 2],
             cache: CacheBindings,
         }
         let scope = device.begin_scope("Trace");
@@ -105,10 +109,36 @@ impl Renderer {
                 _ => 1,
             },
             cache_handovers: cache.handovers,
-            _pad: [0; 3],
+            checkerboard: u32::from(self.settings.checkerboard),
+            _pad: [0; 2],
             cache: cache.bindings,
         })?;
         device.dispatch_2d(self.pipelines.get(self.trace), targets.width, targets.height, 8);
+        device.end_scope(scope);
+        Ok(())
+    }
+
+    /// Fills in the pixels a checkerboard trace pass skipped, from their
+    /// traced neighbors.
+    fn checkerboard_fill_pass(&mut self, device: &mut Device) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct Pass {
+            gbuffer: GBufferIndices,
+            signals: [u32; 3],
+            _pad: u32,
+        }
+        let scope = device.begin_scope("Checkerboard fill");
+        let targets = &self.targets;
+        targets.read_gbuffer(device);
+        device.write_textures(&targets.noisy.all());
+        device.set_pass_constants(&Pass {
+            gbuffer: targets.gbuffer_indices(device),
+            signals: signal_uavs(device, &targets.noisy),
+            _pad: 0,
+        })?;
+        let pipeline = self.pipelines.get(self.checkerboard_fill);
+        device.dispatch_2d(pipeline, targets.width, targets.height, 8);
         device.end_scope(scope);
         Ok(())
     }
@@ -239,7 +269,7 @@ impl Renderer {
             accumulation: u32,
             sample_index: u32,
             max_bounces: u32,
-            _pad: u32,
+            trace_clouds: u32,
             clouds: [u32; 2],
             _pad1: [u32; 2],
         }
@@ -250,7 +280,7 @@ impl Renderer {
             accumulation: device.texture_uav(targets.accumulation, 0),
             sample_index: self.reference_samples,
             max_bounces: self.settings.reference_bounces,
-            _pad: 0,
+            trace_clouds: u32::from(self.settings.reference_clouds),
             clouds: cloud_indices(device, clouds),
             _pad1: [0; 2],
         })?;

@@ -316,7 +316,7 @@ impl GpuScene {
             image.width,
             image.height,
             image.format,
-            TextureUsage::SAMPLED,
+            TextureUsage::SAMPLED | TextureUsage::UPLOADED,
         )
         .with_mips(image.mips.len() as u32);
         let texture = device.create_texture(&desc)?;

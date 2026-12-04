@@ -8,10 +8,10 @@ a physically based sky with volumetric clouds, a procedurally generated and
 eroded island with forests, an FFT-simulated ocean, a river and a lake, and AMD
 FSR 4 upscaling and frame generation. It targets Direct3D 12 on Windows 11.
 
-**Status:** a first pass through every milestone of the [plan](docs/PLAN.md) is
-finished and the demo landscape runs end to end. Several milestones are
-*partial*; the plan's status table and [As built](docs/design/11-as-built.md)
-say exactly what is and is not there.
+**Status:** two passes through every milestone of the [plan](docs/PLAN.md)
+are finished and the demo landscape runs end to end, with weather, seasons and
+night. A few milestones are still *partial*; the plan's status table and
+[As built](docs/design/11-as-built.md) say exactly what is and is not there.
 
 ## Run the demo
 
@@ -42,9 +42,14 @@ peaks, with the sun climbing as it goes.
 | `W` `A` `S` `D`, `Q` `E` | Move; down and up |
 | Right mouse button | Hold to look around |
 | `Shift` / `Ctrl` | Move faster / slower |
+| `Tab` | Settings panel on / off |
 | `P` | Lighting: hybrid → path traced → reference |
 | `G` | Pause or resume FSR frame generation (needs `--set r.frame_generation=true`) |
 | `N` | Denoiser on / off |
+| `K` / `L` | An hour earlier / later |
+| `M` | A month later (the seasons) |
+| `J` | Next weather: clear, fair, cloudy, overcast, foggy, rain, storm, snow |
+| `R` | Throw a stone into the water ten meters ahead |
 | `F1` – `F9` | Final image, then debug views: albedo, normals, roughness, depth, motion, sun shadow, indirect diffuse, indirect specular |
 | `[` `]` | Darker / brighter |
 | `X` | Automatic exposure on / off |
@@ -61,7 +66,7 @@ cargo xtask run --release -- --set r.lighting=pathtraced
 ```
 
 ```powershell
-cargo xtask run --release -- --set app.tour=false --set sun.elevation=8 --set clouds.coverage=0.6
+cargo xtask run --release -- --set app.tour=false --set time.hour=19.5 --set weather=storm
 ```
 
 More in the guide: [the demo](docs/guide/02-the-demo.md) and
@@ -71,16 +76,19 @@ More in the guide: [the demo](docs/guide/02-the-demo.md) and
 
 | Area | Built | Not built yet |
 | --- | --- | --- |
-| Lighting | Traced sun shadows, one-bounce diffuse and specular GI, own denoiser; real-time multi-bounce path tracing; progressive reference path tracer | Local lights, radiance caches, FSR Ray Regeneration |
-| AMD FSR | FSR 4 upscaling in every quality mode; frame generation | Anti-Lag 2, HDR, Ray Regeneration, Radiance Caching |
-| Sky | Physically based atmosphere, time of day, volumetric clouds with shadows | Night sky, volumetric fog and light shafts |
-| Terrain | CPU generation with fluvial, thermal and hydraulic erosion and hydrology; layered scanned materials; 250,000 trees with LODs and baked imposters | Geometric terrain LOD, grass, regions beyond 8 km |
-| Water | FFT ocean with foam and shore interaction; river and lake with flow; traced reflections, refraction, absorption | Underwater, caustics, waterfalls, interactive ripples |
-| Display | Automatic exposure, bloom, AgX tone mapping | HDR output, depth of field, motion blur |
+| Lighting | Traced sun shadows, one-bounce diffuse and specular GI, own denoiser or FSR Ray Regeneration; local lights with reservoir resampling; real-time multi-bounce path tracing; progressive reference path tracer with a split-screen compare view | Radiance caches (FSR Radiance Caching is built but compiled out) |
+| AMD FSR | FSR 4 upscaling in every quality mode; frame generation; Ray Regeneration; Anti-Lag 2 | Radiance Caching (experimental) |
+| Sky | Physically based atmosphere, sun and moon, stars, volumetric clouds with shadows, volumetric fog with light shafts, weather and seasons | — |
+| Terrain | CPU generation with fluvial, thermal and hydraulic erosion and hydrology; geometric LOD; layered scanned materials; 250,000 trees with LODs and baked imposters; grass | GPU generation, regions beyond 8 km |
+| Water | FFT ocean with foam and shore interaction; river and lake with flow; traced reflections, refraction, absorption; caustics; underwater; interactive ripples; water in rays and in the reference | Waterfalls and white water |
+| Display | Automatic exposure, bloom, AgX tone mapping, HDR10 output, depth of field, motion blur, quality presets | Texture streaming |
 
-Measured on a Radeon RX 9070 XT in the forest stretch of the flight, release
-build, FSR quality mode: about 180 fps at 1600 x 900 and about 88 fps at
-2560 x 1440, before frame generation.
+Measured on a Radeon RX 9070 XT, release build, FSR quality mode, before
+frame generation: after the first pass, about 180 fps at 1600 x 900 and about
+88 fps at 2560 x 1440 in the forest stretch of the flight. The second pass
+added fog, grass, local lights and water in rays; at 1600 x 900 the places it
+was tested in run at about 110 to 160 fps. The settings panel (Tab) shows the
+cost of every pass.
 
 ## Documents
 

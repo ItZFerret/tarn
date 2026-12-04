@@ -1,5 +1,6 @@
 //! Small image utilities for checking the renderer's output: cropping a
-//! region for a closer look and measuring how far two captures differ.
+//! region for a closer look, measuring how far two captures differ, and
+//! averaging a region's color.
 
 use image::{Rgba, RgbaImage, imageops};
 
@@ -40,6 +41,20 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             canvas.save(output)?;
             Ok(())
         }
+        ["mean", input, x, y, w, h] => {
+            let image = image::open(input)?.to_rgba8();
+            let region = imageops::crop_imm(&image, x.parse()?, y.parse()?, w.parse()?, h.parse()?)
+                .to_image();
+            let mut sum = [0.0f64; 3];
+            for pixel in region.pixels() {
+                for (total, value) in sum.iter_mut().zip(pixel.0) {
+                    *total += f64::from(value);
+                }
+            }
+            let count = f64::from(region.width() * region.height()).max(1.0);
+            println!("{:.1} {:.1} {:.1}", sum[0] / count, sum[1] / count, sum[2] / count);
+            Ok(())
+        }
         ["diff", a, b, rest @ ..] => {
             let (a, b) = (image::open(a)?.to_rgba8(), image::open(b)?.to_rgba8());
             if a.dimensions() != b.dimensions() {
@@ -71,7 +86,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         _ => Err("usage: cargo xtask image crop <in> <out> <x> <y> <w> <h> [scale]\n       \
                   cargo xtask image compare <a> <b> <out> [<x> <y> <w> <h> [scale]]\n       \
-                  cargo xtask image diff <a> <b> [<out>]"
+                  cargo xtask image diff <a> <b> [<out>]
+                         cargo xtask image mean <in> <x> <y> <w> <h>"
             .into()),
     }
 }

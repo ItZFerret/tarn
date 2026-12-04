@@ -1,7 +1,8 @@
-// Water for the reference renderer.
+// Water for rays: the reference renderer's paths, and the real-time
+// integrators' traced rays (water_seen_by_ray, used by lighting/trace.hlsl).
 //
 // Water is not in the acceleration structure (the real-time path draws it
-// in its own pass), so the path tracer finds it on its own: the sea is the
+// in its own pass), so rays find it on their own: the sea is the
 // plane at sea level, and rivers and lakes are the landscape's water-level
 // texture, which a ray is marched against. At the surface a path is
 // reflected or refracted as by a smooth dielectric (exact Fresnel, choosing
@@ -43,8 +44,9 @@ float above_inland(float3 p)
     return p.y - inland_level(p.xz);
 }
 
-// The first water surface along a ray, before `t_end`.
-WaterHit find_water(float3 origin, float3 direction, float t_end)
+// The first water surface along a ray, before `t_end`. Rivers and lakes
+// are looked for up to `inland_span` meters away, in `steps` steps.
+WaterHit find_water_within(float3 origin, float3 direction, float t_end, uint steps, float inland_span)
 {
     WaterHit result;
     result.found = false;
@@ -66,13 +68,12 @@ WaterHit find_water(float3 origin, float3 direction, float t_end)
     // until it changes sides of the surface, then halve the interval.
     if (g_frame.inland_water_level != INVALID_INDEX)
     {
-        static const uint STEPS = 64;
-        float span = min(result.t, 4000.0);
+        float span = min(result.t, inland_span);
         bool start_above = above_inland(origin) > 0.0;
         float near = 0.0;
-        for (uint i = 1; i <= STEPS; i++)
+        for (uint i = 1; i <= steps; i++)
         {
-            float far = span * pow2(float(i) / STEPS);
+            float far = span * pow2(float(i) / steps);
             if ((above_inland(origin + direction * far) > 0.0) != start_above)
             {
                 for (uint j = 0; j < 12; j++)
@@ -92,6 +93,12 @@ WaterHit find_water(float3 origin, float3 direction, float t_end)
         }
     }
     return result;
+}
+
+// The first water surface along a reference path, before `t_end`.
+WaterHit find_water(float3 origin, float3 direction, float t_end)
+{
+    return find_water_within(origin, direction, t_end, 64, 4000.0);
 }
 
 // The water's elevation where a path in it is, for its glow.
@@ -124,6 +131,31 @@ float3 water_normal(float3 position, bool fresh, float footprint)
     StructuredBuffer<OceanConstants> buffer = ResourceDescriptorHeap[constants];
     OceanSurface surface = sample_ocean_surface(buffer[0], position.xz, float2(footprint, 0.0), float2(0.0, footprint));
     return normalize(float3(-surface.slope.x, 1.0, -surface.slope.y));
+}
+
+// The light a real-time traced ray sees where it meets water at `position`
+// from above, arriving along `direction`, `distance` meters from where it
+// started: the sky reflected by the surface (exact Fresnel), and the light
+// the water scatters up out of its depths. The bottom is not traced; deep
+// water is assumed. (The reference renderer instead carries on through.)
+float3 water_seen_by_ray(float3 position, float3 direction, float distance, bool fresh)
+{
+    float3 normal = water_normal(position, fresh, max(distance * 0.01, 0.05));
+    float cos_i = saturate(dot(-direction, normal));
+    float reflectance = fresnel_dielectric(max(cos_i, 1e-3), WATER_IOR);
+    float3 reflected = reflect(direction, normal);
+    reflected.y = abs(reflected.y);
+    float3 refracted = refract(direction, normal, 1.0 / WATER_IOR);
+    float3 below = any(refracted != 0.0) ? water_glow(2.0, refracted, fresh) : 0.0;
+    return reflectance * sky_radiance(reflected) + (1.0 - reflectance) * below;
+}
+
+// Whether `position` is above both the sea and any river or lake under it:
+// where real-time rays look for water at all.
+bool above_water(float3 position)
+{
+    bool above_sea = g_frame.ocean.y <= 0.5 || position.y > g_frame.ocean.x;
+    return above_sea && above_inland(position) > 0.0;
 }
 
 // Dims a path that crossed `distance` meters of water along `direction`

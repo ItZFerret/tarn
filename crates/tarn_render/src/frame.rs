@@ -76,7 +76,8 @@ pub(crate) struct FrameConstants {
     pub(crate) inland_water_level: u32,
     pub(crate) light_buffer: u32,
     pub(crate) light_count: u32,
-    pub(crate) _pad: u32,
+    pub(crate) ripple_heights: u32,
+    pub(crate) ripple_window: Vec4,
 }
 
 /// `(width, height, 1 / width, 1 / height)`.
@@ -97,8 +98,8 @@ mod tests {
 
     #[test]
     fn layout_matches_the_shader() {
-        // 8 matrices, 24 vectors, 6 rows of four 32-bit scalars.
-        assert_eq!(size_of::<FrameConstants>(), 8 * 64 + 24 * 16 + 6 * 16);
+        // 8 matrices, 25 vectors, 6 rows of four 32-bit scalars.
+        assert_eq!(size_of::<FrameConstants>(), 8 * 64 + 25 * 16 + 6 * 16);
     }
 
     #[test]

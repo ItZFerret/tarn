@@ -2,12 +2,13 @@
 //!
 //! Both run at display resolution after upscaling (and after rain and snow,
 //! which they blur too), on the exposed scene radiance, before bloom and tone
-//! mapping. Settings: [`RenderSettings::depth_of_field`] and
+//! mapping, as passes of the frame's render graph. Settings: [`RenderSettings::depth_of_field`] and
 //! [`RenderSettings::motion_blur`]. Shaders: `shaders/post/depth_of_field.hlsl`
 //! and `shaders/post/motion_blur.hlsl`.
 
 use bytemuck::{Pod, Zeroable};
-use tarn_core::{Handle, Result};
+use tarn_core::Result;
+use tarn_graph::{RenderGraph, TextureId};
 use tarn_rhi::*;
 
 use crate::pipelines::{PipelineId, Pipelines};
@@ -18,12 +19,14 @@ const MAX_MOTION_PIXELS: f32 = 48.0;
 /// Largest depth-of-field blur radius, in display pixels.
 const MAX_COC_PIXELS: f32 = 24.0;
 
-/// The textures a lens pass reads besides its input.
+/// What the lens passes read besides their input.
 pub(crate) struct LensInputs {
     /// The depth buffer (render resolution).
-    pub(crate) depth: Handle<Texture>,
+    pub(crate) depth: TextureId,
     /// The G-buffer's motion vectors (render resolution).
-    pub(crate) motion: Handle<Texture>,
+    pub(crate) motion: TextureId,
+    /// The display size, in pixels: the size of the input and the output.
+    pub(crate) size: (u32, u32),
 }
 
 #[repr(C)]
@@ -55,7 +58,6 @@ struct DepthOfFieldPass {
 pub(crate) struct Lens {
     depth_of_field: PipelineId,
     motion_blur: PipelineId,
-    scratch: Option<Handle<Texture>>,
 }
 
 impl Lens {
@@ -63,91 +65,83 @@ impl Lens {
         Ok(Self {
             depth_of_field: pipelines.compute(device, "post/depth_of_field.hlsl")?,
             motion_blur: pipelines.compute(device, "post/motion_blur.hlsl")?,
-            scratch: None,
         })
     }
 
-    /// A texture the size and format of `like`, kept between frames.
-    fn scratch(&mut self, device: &mut Device, like: Handle<Texture>) -> Result<Handle<Texture>> {
-        let (width, height) = {
-            let desc = device.texture_desc(like);
-            (desc.width, desc.height)
-        };
-        if let Some(texture) = self.scratch {
-            let desc = device.texture_desc(texture);
-            if (desc.width, desc.height) == (width, height) {
-                return Ok(texture);
-            }
-            device.destroy_texture(texture);
-        }
-        let texture = device.create_texture(&TextureDesc::new_2d(
-            "lens scratch",
-            width,
-            height,
-            Format::Rgba16Float,
-            TextureUsage::SAMPLED | TextureUsage::STORAGE,
-        ))?;
-        self.scratch = Some(texture);
-        Ok(texture)
-    }
-
-    /// Applies whichever lens effects `settings` turn on to `color`, and
-    /// returns the texture that holds the result (`color` itself, or the
-    /// lens's own texture).
-    pub(crate) fn apply(
-        &mut self,
-        device: &mut Device,
-        pipelines: &Pipelines,
+    /// Adds whichever lens effects `settings` turn on to `graph`, applied to
+    /// `color`, and returns the texture that will hold the result (`color`
+    /// itself when they are all off).
+    pub(crate) fn add_passes<'a>(
+        &self,
+        graph: &mut RenderGraph<'a, Device>,
+        pipelines: &'a Pipelines,
         settings: &RenderSettings,
-        color: Handle<Texture>,
+        color: TextureId,
         inputs: &LensInputs,
-    ) -> Result<Handle<Texture>> {
-        let blur = settings.motion_blur.clamp(0.0, 1.0);
-        if settings.depth_of_field.is_none() && blur <= 0.0 {
-            return Ok(color);
-        }
-        let scratch = self.scratch(device, color)?;
-        let desc = device.texture_desc(color);
-        let (width, height) = (desc.width, desc.height);
+    ) -> TextureId {
+        let (width, height) = inputs.size;
+        let (depth, motion) = (inputs.depth, inputs.motion);
+        let usage = TextureUsage::SAMPLED | TextureUsage::STORAGE;
+        let target = |graph: &mut RenderGraph<'a, Device>, name: &str| {
+            graph.create_texture(TextureDesc::new_2d(
+                name,
+                width,
+                height,
+                Format::Rgba16Float,
+                usage,
+            ))
+        };
         let mut current = color;
-        let mut other = scratch;
 
         if let Some(lens) = settings.depth_of_field {
-            let scope = device.begin_scope("Depth of field");
-            device.read_textures(&[current, inputs.depth]);
-            device.write_textures(&[other]);
-            let focal_length = lens.focal_length.max(1.0) * 0.001;
-            device.set_pass_constants(&DepthOfFieldPass {
-                input: device.texture_srv(current),
-                output: device.texture_uav(other, 0),
-                depth: device.texture_srv(inputs.depth),
-                _pad: 0,
-                focus: lens.focus_distance,
-                aperture: focal_length / lens.f_number.max(0.5),
-                focal_length,
-                max_pixels: MAX_COC_PIXELS,
-            })?;
-            device.dispatch_2d(pipelines.get(self.depth_of_field), width, height, 8);
-            device.end_scope(scope);
-            (current, other) = (other, current);
+            let output = target(graph, "depth of field");
+            let pipeline = self.depth_of_field;
+            let input = current;
+            graph.pass("Depth of field").read(input).read(depth).write(output).run(move |pass| {
+                let (input, depth, output) =
+                    (pass.texture(input), pass.texture(depth), pass.texture(output));
+                let device = pass.backend();
+                let focal_length = lens.focal_length.max(1.0) * 0.001;
+                device.set_pass_constants(&DepthOfFieldPass {
+                    input: device.texture_srv(input),
+                    output: device.texture_uav(output, 0),
+                    depth: device.texture_srv(depth),
+                    _pad: 0,
+                    focus: lens.focus_distance,
+                    aperture: focal_length / lens.f_number.max(0.5),
+                    focal_length,
+                    max_pixels: MAX_COC_PIXELS,
+                })?;
+                device.dispatch_2d(pipelines.get(pipeline), width, height, 8);
+                Ok(())
+            });
+            current = output;
         }
+        let blur = settings.motion_blur.clamp(0.0, 1.0);
         if blur > 0.0 {
-            let scope = device.begin_scope("Motion blur");
-            device.read_textures(&[current, inputs.depth, inputs.motion]);
-            device.write_textures(&[other]);
-            device.set_pass_constants(&MotionBlurPass {
-                input: device.texture_srv(current),
-                output: device.texture_uav(other, 0),
-                depth: device.texture_srv(inputs.depth),
-                motion: device.texture_srv(inputs.motion),
-                shutter: blur,
-                max_pixels: MAX_MOTION_PIXELS,
-                _pad: [0.0; 2],
-            })?;
-            device.dispatch_2d(pipelines.get(self.motion_blur), width, height, 8);
-            device.end_scope(scope);
-            current = other;
+            let output = target(graph, "motion blur");
+            let pipeline = self.motion_blur;
+            let input = current;
+            graph.pass("Motion blur").read(input).read(depth).read(motion).write(output).run(
+                move |pass| {
+                    let (input, output) = (pass.texture(input), pass.texture(output));
+                    let (depth, motion) = (pass.texture(depth), pass.texture(motion));
+                    let device = pass.backend();
+                    device.set_pass_constants(&MotionBlurPass {
+                        input: device.texture_srv(input),
+                        output: device.texture_uav(output, 0),
+                        depth: device.texture_srv(depth),
+                        motion: device.texture_srv(motion),
+                        shutter: blur,
+                        max_pixels: MAX_MOTION_PIXELS,
+                        _pad: [0.0; 2],
+                    })?;
+                    device.dispatch_2d(pipelines.get(pipeline), width, height, 8);
+                    Ok(())
+                },
+            );
+            current = output;
         }
-        Ok(current)
+        current
     }
 }

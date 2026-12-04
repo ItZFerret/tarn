@@ -7,10 +7,13 @@
 
 cbuffer Pass : register(b2)
 {
-    uint p_input;  // Texture2D<float4>, a small blurred copy of the exposed frame
+    uint p_input;  // Texture2D<float4>, a small blurred copy of the frame
     uint p_output; // RWStructuredBuffer<float>: [0] = average scene luminance in nits
+    // What the input still has to be multiplied by to be exposed: 1 when it
+    // already is, this frame's exposure when it holds nits (the reference
+    // renderer's running average).
+    float p_remaining_exposure;
     uint p_pad0;
-    uint p_pad1;
 };
 
 [numthreads(1, 1, 1)]
@@ -27,8 +30,8 @@ void main()
         for (int x = 0; x < WIDTH; x++)
         {
             float2 uv = (float2(x, y) + 0.5) / float2(WIDTH, HEIGHT);
-            // The input holds radiance times this frame's exposure.
-            float nits = luminance(input.SampleLevel(g_linear_clamp, uv, 0.0).rgb) / g_frame.exposure;
+            float exposed = luminance(input.SampleLevel(g_linear_clamp, uv, 0.0).rgb) * p_remaining_exposure;
+            float nits = exposed / g_frame.exposure;
             float2 centered = uv * 2.0 - 1.0;
             float weight = 1.0 - 0.6 * saturate(dot(centered, centered));
             sum += log2(max(nits, 1e-3)) * weight;

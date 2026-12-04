@@ -15,6 +15,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::{Interface, PCSTR, s};
 
 use crate::descriptors::DescriptorHeap;
+use crate::memory::{MemoryStats, Placement, TextureHeaps};
 use crate::resource::*;
 use crate::timers::Timers;
 use crate::util::*;
@@ -70,6 +71,9 @@ pub(crate) enum Garbage {
     Bindless(u32),
     Rtv(u32),
     Dsv(u32),
+    /// Heap memory of a placed texture; deferred after its resource, so it
+    /// is reused only once the texture is gone.
+    Placement(Placement),
 }
 
 /// A page of CPU-writable memory the GPU can copy from.
@@ -110,6 +114,8 @@ pub struct Texture {
     pub(crate) uavs: Vec<u32>,
     pub(crate) rtv: Option<u32>,
     pub(crate) dsv: Option<u32>,
+    /// Where in the texture heaps it was placed; `None` if committed.
+    pub(crate) placement: Option<Placement>,
 }
 
 /// A GPU buffer. Opaque: refer to it with a [`Handle<Buffer>`].
@@ -175,6 +181,9 @@ pub struct Device {
     /// Pipelines already reported for being given too few pass constants.
     pub(crate) reported_pipelines: std::collections::HashSet<Handle<Pipeline>>,
     caps: Caps,
+    /// Heaps that sampled-only textures are placed in. Last, so it is
+    /// dropped after every texture placed in it.
+    texture_heaps: TextureHeaps,
 }
 
 impl Device {
@@ -286,6 +295,7 @@ impl Device {
             bound_pipeline: None,
             reported_pipelines: std::collections::HashSet::new(),
             caps,
+            texture_heaps: TextureHeaps::new(),
         };
         this.restore_state();
         Ok(this)
@@ -422,6 +432,7 @@ impl Device {
                 Garbage::Bindless(index) => self.bindless.release(index),
                 Garbage::Rtv(index) => self.rtvs.release(index),
                 Garbage::Dsv(index) => self.dsvs.release(index),
+                Garbage::Placement(placement) => self.texture_heaps.release(placement),
             }
         }
     }
@@ -548,6 +559,16 @@ impl Device {
             .intersects(TextureUsage::RENDER_TARGET | TextureUsage::DEPTH)
             .then_some(&clear as *const _);
 
+        // Textures that are only sampled, and uploaded in full before use,
+        // can share heaps that are not zeroed (see memory.rs).
+        let placeable = usage == TextureUsage::SAMPLED | TextureUsage::UPLOADED;
+        if placeable && let Some((resource, placement)) = self.place_texture(resource_desc)? {
+            let texture =
+                self.register_texture(resource, desc.clone(), D3D12_RESOURCE_STATE_COMMON)?;
+            self.textures.get_mut(texture).expect("just registered").placement = Some(placement);
+            return Ok(texture);
+        }
+
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: valid descriptions that outlive the call.
         unsafe {
@@ -566,6 +587,56 @@ impl Device {
         self.register_texture(resource, desc.clone(), D3D12_RESOURCE_STATE_COMMON)
     }
 
+    /// Places a sampled-only texture in the texture heaps: at 4 KiB alignment
+    /// if it is small enough for that, else 64 KiB. `None` if it is too big
+    /// to place, and is to be committed instead.
+    fn place_texture(
+        &mut self,
+        mut desc: D3D12_RESOURCE_DESC,
+    ) -> Result<Option<(ID3D12Resource, Placement)>> {
+        desc.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: plain query with a valid description.
+        let mut info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.Alignment != desc.Alignment {
+            desc.Alignment = 0;
+            // SAFETY: as above.
+            info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        }
+        if info.SizeInBytes == u64::MAX {
+            return Ok(None);
+        }
+        let Some(placement) =
+            self.texture_heaps.allocate(&self.device, info.SizeInBytes, info.Alignment)?
+        else {
+            return Ok(None);
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: the range [offset, offset + size) of the heap was just
+        // allocated for this resource alone, at the alignment it needs.
+        let created = unsafe {
+            self.device.CreatePlacedResource(
+                self.texture_heaps.heap(placement),
+                placement.offset,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+        };
+        if let Err(error) = created {
+            self.texture_heaps.release(placement);
+            return Err(self.removal_or(error, "placing a texture"));
+        }
+        Ok(Some((resource.expect("CreatePlacedResource succeeded"), placement)))
+    }
+
+    /// How much memory the heaps that sampled textures are placed in hold.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let placed =
+            self.textures.iter().filter(|(_, texture)| texture.placement.is_some()).count();
+        self.texture_heaps.stats(placed)
+    }
+
     /// Wraps an existing Direct3D texture (such as a swapchain buffer) in a
     /// handle and creates its views.
     pub(crate) fn register_texture(
@@ -577,8 +648,16 @@ impl Device {
         set_name(&resource, &desc.name);
         let usage = desc.usage;
         let layers = desc.depth_or_layers();
-        let mut entry =
-            Texture { resource, desc, state, srv: None, uavs: Vec::new(), rtv: None, dsv: None };
+        let mut entry = Texture {
+            resource,
+            desc,
+            state,
+            srv: None,
+            uavs: Vec::new(),
+            rtv: None,
+            dsv: None,
+            placement: None,
+        };
         let desc = &entry.desc;
         let resource = &entry.resource;
 
@@ -727,6 +806,9 @@ impl Device {
             self.defer(Garbage::Dsv(index));
         }
         self.defer(Garbage::Resource(entry.resource));
+        if let Some(placement) = entry.placement {
+            self.defer(Garbage::Placement(placement));
+        }
     }
 
     pub(crate) fn texture(&self, texture: Handle<Texture>) -> &Texture {

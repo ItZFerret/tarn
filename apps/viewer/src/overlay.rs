@@ -163,6 +163,8 @@ fn contents(ui: &mut egui::Ui, panel: &mut Panel<'_>, weather: &mut usize) {
         });
         ui.checkbox(&mut settings.denoise, "Denoise");
         ui.checkbox(&mut settings.ray_regeneration, "FSR Ray Regeneration");
+        ui.checkbox(&mut settings.compare, "Compare with reference (split screen)");
+        ui.checkbox(&mut settings.checkerboard, "Checkerboard tracing");
         #[cfg(feature = "radiance-cache")]
         ui.checkbox(&mut settings.radiance_cache, "FSR Radiance Caching");
         ui.checkbox(&mut settings.grass, "Grass");

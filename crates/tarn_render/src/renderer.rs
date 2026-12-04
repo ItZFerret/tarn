@@ -1,10 +1,12 @@
 //! The renderer: owns the GPU scene and runs the frame.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use tarn_core::math::*;
 use tarn_core::{Error, Handle, Result};
 use tarn_fsr::{GenerationFrame, Quality, UpscaleFrame, Upscaler};
+use tarn_graph::{RenderGraph, TransientPool};
 use tarn_rhi::*;
 use tarn_scene::*;
 use tracing::{info, warn};
@@ -17,10 +19,11 @@ use crate::local_lights::LocalLights;
 use crate::ocean::OceanSystem;
 use crate::overlay::Overlay;
 use crate::pipelines::{PipelineId, Pipelines, RasterDesc};
-use crate::post::{AutoExposure, Post};
+use crate::post::{AutoExposure, Post, PostFrame};
 #[cfg(feature = "radiance-cache")]
 use crate::radiance_cache::RadianceCachePasses;
 use crate::ray_regeneration::RayRegeneration;
+use crate::ripples::Ripples;
 use crate::scene::GpuScene;
 use crate::sky::Sky;
 use crate::targets::Targets;
@@ -122,6 +125,11 @@ pub struct RenderSettings {
     pub denoise: bool,
     /// Longest path the reference renderer follows, in bounces.
     pub reference_bounces: u32,
+    /// Whether the reference renderer path traces the clouds (paths enter
+    /// the cloud volume and scatter inside it) rather than compositing the
+    /// real-time clouds over its image. Slower per sample, and the ground
+    /// truth to judge the real-time clouds against.
+    pub reference_clouds: bool,
     /// How many surfaces a path visits after the one on screen in
     /// [`LightingMode::PathTraced`]. One is what the hybrid mode does; three
     /// is close to the reference outdoors.
@@ -149,6 +157,13 @@ pub struct RenderSettings {
     /// Whether fog is shadowed by the scene (light shafts), at the cost of a
     /// ray per fog sample.
     pub fog_shadows: bool,
+    /// Trace the real-time integrators' rays for only every other pixel
+    /// (a checkerboard that alternates each frame) and fill in the rest from
+    /// their neighbors: half the rays, for slightly softer shadows and
+    /// lighting. (On the demo it saves about a fifth of the trace pass's
+    /// time; rays that are skipped are the cheaper, coherent ones less often
+    /// than one would hope.)
+    pub checkerboard: bool,
     /// Whether falling rain and snow are drawn.
     pub precipitation: bool,
     /// Whether grass grows on the landscape near the camera.
@@ -173,6 +188,12 @@ pub struct RenderSettings {
     pub motion_blur: f32,
     /// Depth of field, or `None` for everything in focus.
     pub depth_of_field: Option<DepthOfField>,
+    /// Split screen: the right half shows the reference path tracer, left
+    /// the real-time integrator, divided by a white line. The reference
+    /// half starts over whenever the view changes and converges while it
+    /// holds still. Ignored when [`lighting`](Self::lighting) is already
+    /// the reference.
+    pub compare: bool,
     /// How bright an HDR display is driven. Used when the output texture is
     /// HDR10 ([`Format::R10G10B10A2Unorm`](tarn_rhi::Format)); ignored for SDR.
     pub hdr: HdrOutput,
@@ -200,8 +221,8 @@ impl Default for HdrOutput {
 /// [`RenderSettings::with_preset`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Preset {
-    /// For integrated and older GPUs: FSR Performance, no grass, fog without
-    /// light shafts.
+    /// For integrated and older GPUs: FSR Performance, checkerboard tracing,
+    /// no grass, fog without light shafts.
     Low,
     /// FSR Balanced, everything on.
     Medium,
@@ -249,6 +270,7 @@ impl RenderSettings {
             fog_steps,
             fog_shadows,
             grass,
+            checkerboard: preset == Preset::Low,
             ..self
         }
     }
@@ -279,6 +301,7 @@ impl Default for RenderSettings {
             lighting: LightingMode::Hybrid,
             denoise: true,
             reference_bounces: 8,
+            reference_clouds: true,
             path_bounces: 3,
             exposure_ev: 14.0,
             auto_exposure: AutoExposure::default(),
@@ -290,6 +313,7 @@ impl Default for RenderSettings {
             debug_view: DebugView::None,
             fog_steps: 16,
             fog_shadows: true,
+            checkerboard: false,
             precipitation: true,
             grass: true,
             ray_regeneration: false,
@@ -297,6 +321,7 @@ impl Default for RenderSettings {
             radiance_cache: false,
             motion_blur: 0.5,
             depth_of_field: None,
+            compare: false,
             hdr: HdrOutput::default(),
         }
     }
@@ -372,25 +397,35 @@ pub struct Renderer {
     pub(crate) has_history: bool,
     /// Samples accumulated by the reference renderer, and what they are of.
     pub(crate) reference_samples: u32,
-    reference_key: Option<(Mat4, u64, [u32; 2], Environment, u32)>,
+    reference_key: Option<(Mat4, u64, [u32; 2], Environment, u32, bool)>,
 
     gbuffer: PipelineId,
     gbuffer_double_sided: PipelineId,
     grass: PipelineId,
     sky_motion: PipelineId,
     pub(crate) trace: PipelineId,
+    pub(crate) checkerboard_fill: PipelineId,
     pub(crate) temporal: PipelineId,
     pub(crate) atrous: PipelineId,
     pub(crate) composite: PipelineId,
     pub(crate) path_trace: PipelineId,
+    /// The split-screen compare view (`post/compare.hlsl`).
+    compare: PipelineId,
     /// AMD FSR Ray Regeneration, the optional replacement for Tarn's denoiser.
     pub(crate) ray_regeneration: RayRegeneration,
     /// AMD FSR Radiance Caching, the optional end of the real-time paths.
     #[cfg(feature = "radiance-cache")]
     pub(crate) radiance_cache: RadianceCachePasses,
     weather: WeatherPasses,
+    /// Interactive ripples on the water around the camera.
+    ripples: Ripples,
     lens: Lens,
     overlay: Overlay,
+    /// The textures that the display passes (upscaling to tone mapping)
+    /// keep only for a frame, owned by the render graph.
+    graph_pool: TransientPool<Device>,
+    /// What the render graph did last, to log when it changes.
+    graph_summary: String,
     pub(crate) local_lights: LocalLights,
     /// The last frame before tone mapping and the factor to nits.
     last_hdr: Option<(Handle<Texture>, f32)>,
@@ -434,14 +469,16 @@ impl Renderer {
             },
         )?;
         let trace = pipelines.compute(device, "lighting/trace.hlsl")?;
+        let checkerboard_fill = pipelines.compute(device, "lighting/checkerboard_fill.hlsl")?;
         let temporal = pipelines.compute(device, "denoise/temporal.hlsl")?;
         let atrous = pipelines.compute(device, "denoise/atrous.hlsl")?;
         let composite = pipelines.compute(device, "lighting/composite.hlsl")?;
         let path_trace = pipelines.compute(device, "reference/path_trace.hlsl")?;
+        let compare = pipelines.compute(device, "post/compare.hlsl")?;
         let ray_regeneration = RayRegeneration::new(device, &mut pipelines)?;
         #[cfg(feature = "radiance-cache")]
         let radiance_cache = RadianceCachePasses::new(device, &mut pipelines)?;
-        let post = Post::new(device, &mut pipelines, desc.width.max(1), desc.height.max(1))?;
+        let post = Post::new(device, &mut pipelines)?;
 
         let sky = Sky::new(device, &mut pipelines)?;
         let clouds =
@@ -449,6 +486,7 @@ impl Renderer {
 
         let ocean = OceanSystem::new(device, &mut pipelines)?;
         let weather = WeatherPasses::new(device, &mut pipelines)?;
+        let ripples = Ripples::new(device, &mut pipelines)?;
         let lens = Lens::new(device, &mut pipelines)?;
         let overlay = Overlay::new(device, &mut pipelines)?;
         let local_lights = LocalLights::new(device, &mut pipelines)?;
@@ -477,16 +515,21 @@ impl Renderer {
             grass,
             sky_motion,
             trace,
+            checkerboard_fill,
             temporal,
             atrous,
             composite,
             path_trace,
+            compare,
             ray_regeneration,
             #[cfg(feature = "radiance-cache")]
             radiance_cache,
             weather,
+            ripples,
             lens,
             overlay,
+            graph_pool: TransientPool::new(),
+            graph_summary: String::new(),
             local_lights,
             last_hdr: None,
             post,
@@ -499,9 +542,19 @@ impl Renderer {
     /// resolution (an `Rgba16Float` texture), and the factor that turns its
     /// values into luminance in nits (cd/m²). Read it with
     /// [`Device::read_texture`] after [`render`](Self::render) to save an
-    /// HDR image. `None` before the first frame.
+    /// HDR image; the next `render` may reuse the texture. `None` before the
+    /// first frame.
     pub fn hdr_frame(&self) -> Option<(Handle<Texture>, f32)> {
         self.last_hdr
+    }
+
+    /// Drops something into the water at world `position` (only x and z
+    /// matter): it pushes a patch `radius` meters wide `depth` meters down,
+    /// and ripples spread from there. Ripples are simulated in a window
+    /// about 128 m wide that follows the camera; drops outside it are lost.
+    /// A stone the size of a fist is about `radius` 0.15, `depth` 0.05.
+    pub fn drop_into_water(&mut self, position: Vec3, radius: f32, depth: f32) {
+        self.ripples.drop_at(position.xz(), radius, depth);
     }
 
     /// Replaces the local lights (lamps, lanterns, fires) with `lights`.
@@ -538,7 +591,7 @@ impl Renderer {
     /// Draws an [`egui`] user interface into `layer`, a texture of its own,
     /// instead of over the frame: as [`render_overlay`](Self::render_overlay)
     /// does, but `layer` is cleared to transparent first and left in the
-    /// [`ResourceState::ShaderRead`](tarn_rhi::ResourceState::ShaderRead)
+    /// [`ResourceState::ShaderRead`]
     /// state, holding sRGB-encoded color with premultiplied alpha.
     ///
     /// This is for frame generation: draw into
@@ -593,13 +646,12 @@ impl Renderer {
         };
         let render = quality.map_or((width, height), |quality| quality.render_size(width, height));
         let targets_fit = (self.targets.width, self.targets.height) == render;
-        let post_fits = self.post.size() == (width, height);
         let upscaler_fits = match (&self.upscaler, quality) {
             (Some(upscaler), Some(_)) => upscaler.display_size() == self.display,
             (None, None) => true,
             _ => false,
         };
-        if targets_fit && post_fits && upscaler_fits {
+        if targets_fit && upscaler_fits {
             return Ok(());
         }
 
@@ -617,9 +669,9 @@ impl Renderer {
             self.targets = Targets::new(device, render.0, render.1)?;
             self.clouds.resize(device, render.0, render.1)?;
         }
-        if !post_fits {
-            self.post.resize(device, width, height)?;
-        }
+        // Its textures have the old sizes; it would free them by itself
+        // after a few frames.
+        self.graph_pool.clear(device);
         self.previous = None;
         self.has_history = false;
         self.reference_key = None;
@@ -785,11 +837,32 @@ impl Renderer {
     }
 
     /// How many samples per pixel the reference renderer has accumulated for
-    /// the current view. Zero in other lighting modes.
+    /// the current view. Zero in other lighting modes, unless the compare
+    /// view ([`RenderSettings::compare`]) runs it alongside.
     pub fn reference_samples(&self) -> u32 {
         match self.settings.lighting {
             LightingMode::Reference => self.reference_samples,
+            LightingMode::Hybrid | LightingMode::PathTraced if self.settings.compare => {
+                self.reference_samples
+            }
             LightingMode::Hybrid | LightingMode::PathTraced => 0,
+        }
+    }
+
+    /// Starts the reference renderer's average over when anything it
+    /// renders has changed since the last sample.
+    fn restart_reference_if_changed(&mut self, view_proj_no_jitter: Mat4) {
+        let key = (
+            view_proj_no_jitter,
+            self.scene.instance_generation,
+            [self.targets.width, self.targets.height],
+            self.environment,
+            self.settings.reference_bounces,
+            self.settings.reference_clouds,
+        );
+        if self.reference_key != Some(key) {
+            self.reference_key = Some(key);
+            self.reference_samples = 0;
         }
     }
 
@@ -877,6 +950,8 @@ impl Renderer {
         );
         let [instance_buffer, mesh_buffer, material_buffer] = self.scene.table_indices(device);
         let (light_buffer, light_count) = self.local_lights.constants(device);
+        let (ripple_heights, ripple_window) =
+            self.ripples.next_window(device, camera.position.xz());
         let constants = FrameConstants {
             view_proj,
             inv_view_proj: view_proj.inverse(),
@@ -955,9 +1030,11 @@ impl Renderer {
             inland_water_level: landscape.water_level,
             light_buffer,
             light_count,
-            _pad: 0,
+            ripple_heights,
+            ripple_window,
         };
         device.set_frame_constants(&constants)?;
+        self.ripples.step(device, &self.pipelines, camera.position.xz(), view.delta_time)?;
         self.sky.update(device, &self.pipelines, atmosphere)?;
         self.clouds.prepare(device, &self.pipelines)?;
         self.ocean.simulate(
@@ -1000,22 +1077,17 @@ impl Renderer {
                         [self.targets.depth, self.targets.scene_color],
                     )?;
                 }
+                if self.settings.compare {
+                    // The reference half, from the same cloud layer.
+                    self.restart_reference_if_changed(view_proj_no_jitter);
+                    self.reference_lighting(device, clouds)?;
+                }
                 // Already multiplied by the exposure when it was stored.
                 (self.targets.scene_color, 1.0)
             }
             LightingMode::Reference => {
                 // Any change to what is being rendered restarts the average.
-                let key = (
-                    view_proj_no_jitter,
-                    self.scene.instance_generation,
-                    [width, height],
-                    self.environment,
-                    self.settings.reference_bounces,
-                );
-                if self.reference_key != Some(key) {
-                    self.reference_key = Some(key);
-                    self.reference_samples = 0;
-                }
+                self.restart_reference_if_changed(view_proj_no_jitter);
                 let clouds = self.clouds.render(device, &self.pipelines, None)?;
                 self.reference_lighting(device, clouds)?;
                 self.has_history = false;
@@ -1024,45 +1096,81 @@ impl Renderer {
                 (self.targets.accumulation, exposure)
             }
         };
-        let (mut hdr, remaining_exposure) = lit;
-        if let (Some(upscaler), Some(upscaled)) = (&mut self.upscaler, self.upscaled) {
-            let scope = device.begin_scope("FSR upscale");
-            upscaler.upscale(
-                device,
-                &UpscaleFrame {
-                    color: hdr,
-                    depth: self.targets.depth,
-                    motion: self.targets.motion,
-                    output: upscaled,
-                    render_size: [width, height],
-                    jitter,
-                    delta_time: view.delta_time,
-                    pre_exposure: exposure / exposure_from_ev100(UPSCALER_REFERENCE_EV),
-                    near: camera.near,
-                    fov_y: camera.fov_y,
-                    reset: self.upscale_reset,
-                    sharpness: self.settings.sharpness,
-                },
-            )?;
-            device.end_scope(scope);
+        // From here on the frame is a render graph: upscaling, rain and
+        // snow, lens effects, bloom, the exposure meter and the tone map.
+        let (lit, remaining_exposure) = lit;
+        let resolved_hdr = Cell::new(None);
+        let mut graph = RenderGraph::new();
+        let depth = graph.import_texture("depth", self.targets.depth);
+        let motion = graph.import_texture("motion vectors", self.targets.motion);
+        let output_id = graph.import_texture("output", output);
+        let mut hdr = graph.import_texture("lit scene", lit);
+        let mut hdr_texture = lit;
+        if let (Some(upscaler), Some(upscaled)) = (self.upscaler.as_mut(), self.upscaled) {
+            let frame = UpscaleFrame {
+                color: lit,
+                depth: self.targets.depth,
+                motion: self.targets.motion,
+                output: upscaled,
+                render_size: [width, height],
+                jitter,
+                delta_time: view.delta_time,
+                pre_exposure: exposure / exposure_from_ev100(UPSCALER_REFERENCE_EV),
+                near: camera.near,
+                fov_y: camera.fov_y,
+                reset: self.upscale_reset,
+                sharpness: self.settings.sharpness,
+            };
+            let color = hdr;
+            hdr = graph.import_texture("upscaled color", upscaled);
+            hdr_texture = upscaled;
+            graph
+                .pass("FSR upscale")
+                .read(color)
+                .read(depth)
+                .read(motion)
+                .write(hdr)
+                .run(move |pass| upscaler.upscale(pass.backend(), &frame));
             self.upscale_reset = false;
-            hdr = upscaled;
         }
         // (Not over the reference renderer's running average, which would
         // keep every frame's drops.)
         let falling = self.environment.precipitation.rain + self.environment.precipitation.snow;
-        if self.settings.precipitation
-            && falling > 0.0
-            && self.settings.lighting != LightingMode::Reference
-        {
-            self.weather.precipitation(device, &self.pipelines, [self.targets.depth, hdr])?;
+        let reference = self.settings.lighting == LightingMode::Reference;
+        if self.settings.precipitation && falling > 0.0 && !reference {
+            let (weather, pipelines, color) = (&self.weather, &self.pipelines, hdr);
+            graph.pass("Rain and snow").read(depth).write(color).run(move |pass| {
+                let textures = [pass.texture(depth), pass.texture(color)];
+                weather.precipitation(pass.backend(), pipelines, textures)
+            });
         }
-        if self.settings.lighting != LightingMode::Reference {
-            let inputs = LensInputs { depth: self.targets.depth, motion: self.targets.motion };
-            hdr = self.lens.apply(device, &self.pipelines, &self.settings, hdr, &inputs)?;
+        let size = {
+            let desc = device.texture_desc(hdr_texture);
+            (desc.width, desc.height)
+        };
+        if !reference {
+            let inputs = LensInputs { depth, motion, size };
+            hdr = self.lens.add_passes(&mut graph, &self.pipelines, &self.settings, hdr, &inputs);
         }
-        self.last_hdr = Some((hdr, remaining_exposure / exposure));
-        self.post.run(device, &self.pipelines, &self.settings, hdr, remaining_exposure, output)?;
+        if self.settings.compare && !reference {
+            let compare = (&self.pipelines, self.compare);
+            add_compare_pass(&mut graph, compare, self.targets.accumulation, hdr, size);
+        }
+        let frame = PostFrame {
+            hdr,
+            exposure: remaining_exposure,
+            output: output_id,
+            size,
+            resolved_hdr: &resolved_hdr,
+        };
+        self.post.add_passes(&mut graph, &self.pipelines, &self.settings, frame);
+        let report = graph.execute(device, &mut self.graph_pool)?;
+        let summary = report.to_string();
+        if summary != self.graph_summary {
+            info!("render graph: {summary}");
+            self.graph_summary = summary;
+        }
+        self.last_hdr = resolved_hdr.get().map(|texture| (texture, remaining_exposure / exposure));
 
         self.previous =
             Some(PreviousView { view_proj_no_jitter, camera_position: camera.position, jitter });
@@ -1110,4 +1218,40 @@ impl Renderer {
         device.draw(3, 1);
         device.end_scope(scope);
     }
+}
+
+/// Adds the split-screen compare view's pass: the reference renderer's
+/// `average` over the right half of `color` (display resolution, `size`).
+fn add_compare_pass<'a>(
+    graph: &mut RenderGraph<'a, Device>,
+    (pipelines, pipeline): (&'a Pipelines, PipelineId),
+    average: Handle<Texture>,
+    color: tarn_graph::TextureId,
+    size: (u32, u32),
+) {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Pass {
+        color: u32,
+        reference: u32,
+        split: f32,
+        _pad0: f32,
+        size: [f32; 2],
+        _pad1: [f32; 2],
+    }
+    let reference = graph.import_texture("reference average", average);
+    graph.pass("Compare").read(reference).write(color).run(move |pass| {
+        let (color, reference) = (pass.texture(color), pass.texture(reference));
+        let device = pass.backend();
+        device.set_pass_constants(&Pass {
+            color: device.texture_uav(color, 0),
+            reference: device.texture_srv(reference),
+            split: 0.5,
+            _pad0: 0.0,
+            size: [size.0 as f32, size.1 as f32],
+            _pad1: [0.0; 2],
+        })?;
+        device.dispatch_2d(pipelines.get(pipeline), size.0, size.1, 8);
+        Ok(())
+    });
 }

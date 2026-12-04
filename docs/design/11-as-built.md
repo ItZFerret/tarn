@@ -2,38 +2,55 @@
 
 Pages 00 to 10 are the *design*: what Tarn is meant to become and why. This
 page is the *implementation*: what exists after the first pass through every
-milestone, and where it is simpler than, or different from, the design. When
-the two disagree, this page describes the code.
+milestone and the second pass that closed most partials (2026-12-04), and
+where it is simpler than, or different from, the design. When the two
+disagree, this page describes the code.
 
 The short version: the design describes a GPU-driven engine with a render
-graph. What was built is a smaller, fixed-pipeline renderer that produces the
-same kind of image for one landscape. The simplifications were chosen to get
-every feature on screen end to end; the open items are listed in the
-[plan](../PLAN.md#what-is-left).
+graph. What was built is a smaller renderer that produces the same kind of
+image for one landscape. The passes up to and including lighting run in a
+fixed order; everything after lighting runs through the `tarn_graph` render
+graph. The open items are listed in the [plan](../PLAN.md#what-is-left), and
+its [second pass](../PLAN.md#second-pass-2026-12-04) section lists what
+changed most recently. Where a page-by-page section below still says
+something is missing that the plan's second pass lists as built, the plan is
+current.
 
 ## The frame, as it runs
 
-Every frame is this fixed sequence, written out in
-`crates/tarn_render/src/frame.rs`. Names in **bold** are the GPU timer labels
-shown in the viewer's title bar.
+Names in **bold** are the GPU timer labels shown in the overlay (Tab) and
+logged when the viewer closes. Passes 1 to 13 are a fixed sequence in
+`crates/tarn_render/src/renderer.rs`; passes 14 to 21 are declared to the
+render graph, which skips the ones whose output nothing reads, gives
+transient textures from a pool, and places the transitions.
 
 | # | Pass | Resolution | What it does |
 | --- | --- | --- | --- |
-| 1 | **Sky** | small tables | Atmosphere lookup tables for the current sun |
-| 2 | **Cloud maps** | small tables | Cloud shadow map and the sky panorama rays see |
-| 3 | **Ocean waves** | 3 x 512² tiles | Spectrum, inverse FFT, displacement, slopes, foam |
-| 4 | **G-buffer** | render | Rasterizes visible instances; writes albedo, normal, roughness and metalness, emission, motion, depth |
-| 5 | **Clouds** | half render | Ray-marched clouds, reconstructed over time |
-| 6 | **Trace** | render | One sun shadow ray, one diffuse and one specular ray per pixel (or whole paths in path-traced mode) |
-| 7 | **Denoise** | render | Temporal accumulation, then an edge-stopping blur, per signal |
-| 8 | **Composite** | render | Sun lighting x shadow + indirect x albedo + emission; sky and clouds behind |
-| 9 | **Water surfaces** | render | Ocean, rivers and lakes drawn over the lit image with traced reflections |
-| 10 | **FSR upscale** | render → display | Temporal upscaling and anti-aliasing |
-| 11 | **Bloom** | display | Blurred highlights |
-| 12 | **Tonemap** | display | Exposure, AgX tone curve, output encoding |
+| 1 | **Ripples** | 512² cells | Steps the interactive ripple window around the camera |
+| 2 | **Sky** | small tables | Atmosphere lookup tables for the current sun |
+| 3 | **Cloud maps** | small tables | Cloud shadow map and the sky panorama rays see |
+| 4 | **Ocean waves** | 3 x 512² tiles | Spectrum, inverse FFT, displacement, slopes, foam (when there is sea) |
+| 5 | **G-buffer** | render | Rasterizes visible instances, terrain and grass; writes albedo, normal, roughness and metalness, emission, motion, depth |
+| 6 | **Clouds** | half render | Ray-marched clouds, reconstructed over time |
+| 7 | **Trace** | render | One sun shadow ray, one diffuse and one specular ray per pixel (or whole paths in path-traced mode); rays that cross water see it |
+| 8 | **Checkerboard fill** | render | Only with `r.checkerboard`: fills the pixels not traced this frame |
+| 9 | **Denoise** | render | Temporal accumulation, then an edge-stopping blur, per signal (or FSR Ray Regeneration) |
+| 10 | **Local lights** | render | Lanterns and campfire, sampled with reservoir resampling |
+| 11 | **Composite** | render | Sun lighting x shadow + indirect x albedo + emission; sky and clouds behind |
+| 12 | **Water surfaces** | render | Ocean, rivers and lakes drawn over the lit image with traced reflections |
+| 13 | **Fog**, **Under water** | render | Volumetric fog with traced light shafts; the view from below the surface |
+| 14 | **FSR upscale** | render → display | Temporal upscaling and anti-aliasing |
+| 15 | **Rain and snow** | display | Falling precipitation |
+| 16 | **Depth of field** | display | Only with `r.dof` |
+| 17 | **Motion blur** | display | Only with `r.motion_blur` above 0 |
+| 18 | **Compare** | display | Only with `r.compare`: the reference path tracer on the right half |
+| 19 | **Bloom** | display | Blurred highlights |
+| 20 | **Exposure meter** | display | Measures the image for automatic exposure |
+| 21 | **Tonemap** | display | Exposure, AgX tone curve, SDR or HDR10 output encoding |
 
-In reference mode, passes 6 to 9 are replaced by one progressive path-tracing
-pass that accumulates a sample per pixel per frame at display resolution.
+In reference mode, passes 7 to 13 are replaced by one progressive
+path-tracing pass that accumulates a sample per pixel per frame; it traces
+water and, with `r.reference.clouds`, the clouds as well.
 
 After the frame, if frame generation is on, FSR is handed depth and motion
 vectors and synthesizes one in-between frame inside its own swapchain.
@@ -55,7 +72,16 @@ vectors and synthesizes one in-between frame inside its own swapchain.
 
 - Immediate mode: one command list per frame, recorded in order and submitted
   once. No parallel recording.
-- Committed resources only; no memory allocator.
+- Most resources are committed (one allocation each). Textures that are only
+  sampled and are uploaded in full (`TextureUsage::UPLOADED`: material,
+  landscape and overlay textures) are placed in shared 64 MiB heaps that are
+  not zeroed, small ones at 4 KiB alignment (`tarn_rhi::memory`, a first-fit
+  free list per heap). Render targets, storage textures and buffers stay
+  committed because some of them rely on starting at zero.
+- Each pipeline knows the size of the pass constants its shaders read (from
+  DXC reflection). A draw or dispatch given fewer is skipped with one error,
+  so a build older than the shaders on disk draws an incomplete frame instead
+  of faulting the GPU.
 - Resource states are tracked per texture and buffer and transitioned
   automatically when a pass declares how it uses them.
 - One root signature, one bindless descriptor heap (`ResourceDescriptorHeap`),
@@ -69,8 +95,16 @@ vectors and synthesizes one in-between frame inside its own swapchain.
 
 ### 03 Render graph and shaders
 
-- No render graph. Transient targets are created once per resolution in
-  `tarn_render::targets` and reused.
+- The render graph (`tarn_graph`) runs the passes after lighting (see the
+  frame table above). Passes declare what they read and write; the graph
+  culls passes whose output nothing reads, serves transient textures from a
+  pool that survives across frames (cleared on resize), inserts the
+  transitions and wraps each pass in a GPU timer. The log line
+  `render graph: N of M passes ran; ...` reports it when it changes. The
+  passes before and during lighting are still a fixed sequence over targets
+  created once per resolution in `tarn_render::targets`.
+- `cargo test -p tarn_render --test shaders` compiles every shader entry point
+  under `shaders/`.
 - The shader toolchain is as designed: HLSL 2021, DXC, Shader Model 6.6, a
   disk cache keyed by a hash of sources and options, and hot reload by watching
   every included file. Edit a file under `shaders/` while the viewer runs and

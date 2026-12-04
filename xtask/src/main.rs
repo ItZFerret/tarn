@@ -45,6 +45,7 @@ Commands:
                       Stage, then run the viewer
   image crop <in> <out> <x> <y> <w> <h> [scale]
   image compare <a> <b> <out> [<x> <y> <w> <h> [scale]]
+  image mean <in> <x> <y> <w> <h>
   image diff <a> <b> [<out>]
                       Inspect captured screenshots: enlarge a region, put two
                       captures side by side, or measure how much they differ

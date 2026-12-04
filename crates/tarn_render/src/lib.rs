@@ -26,6 +26,7 @@ mod post;
 mod radiance_cache;
 mod ray_regeneration;
 mod renderer;
+mod ripples;
 mod scene;
 mod sky;
 mod targets;

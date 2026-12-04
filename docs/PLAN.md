@@ -1,23 +1,95 @@
 # Implementation plan
 
 Status: **approved 2026-12-03. First pass through every milestone finished
-2026-12-04.** The demo landscape runs end to end; several milestones are
-*partial*: they deliver what the demo needs and leave named items open.
+2026-12-04; a second pass the same day closed most of the partials.** The
+demo landscape runs end to end. What is still open is named in the table.
 
 | Milestone | State | Open items |
 | --- | --- | --- |
 | M0 Foundations | Done | — |
-| M1 RHI core | Done, simplified | Debug layer not exercised, no overlay UI, no memory allocator |
-| M2 Render graph and geometry | Partial | No render graph, no visibility buffer or meshlets, no texture compression |
-| M3 FSR upscaling and display | Done except HDR | HDR output |
-| M4 Ray tracing and reference | Done except Ray Regeneration | FSR Ray Regeneration, EXR output, split-screen compare |
-| M5 Hybrid global illumination | Partial | Local lights, world-space radiance cache, checkerboard tracing |
-| M6 Sky, clouds and fog | Mostly done | Night sky, volumetric fog with light shafts, path-traced clouds |
-| M7 Terrain | Mostly done | Geometric terrain LOD, 16 km regions, GPU generation |
-| M8 Water | Partial | Caustics, underwater, waterfalls, interactive ripples, water in the reference |
-| M9 Real-time path tracing | Partial | Radiance cache backends, reservoir resampling |
-| M10 Frame generation | Partial | Anti-Lag 2, UI composition, HDR, pacing validation |
-| M11 Polish and documentation | Partial | Depth of field, motion blur, grass, texture streaming, presets |
+| M1 RHI core | Done | Debug layer not exercised (needs Windows Graphics Tools); no DRED |
+| M2 Render graph and geometry | Partial | Render graph drives only the post chain; no visibility buffer, meshlets or GPU culling |
+| M3 FSR upscaling and display | Done | — |
+| M4 Ray tracing and reference | Done | — |
+| M5 Hybrid global illumination | Done except the radiance cache | World-space radiance cache (deliberately skipped, see below) |
+| M6 Sky, clouds and fog | Done | — |
+| M7 Terrain | Mostly done | 16 km regions, GPU generation |
+| M8 Water | Mostly done | Waterfalls and white water; ripples are faint |
+| M9 Real-time path tracing | Partial | Radiance caches (FSR Radiance Caching is built but compiled out) |
+| M10 Frame generation | Done | Pacing measured, not tuned |
+| M11 Polish and documentation | Mostly done | Texture streaming; `cargo xtask check` needs clippy installed |
+
+The **Result** paragraphs under each milestone below describe the *first*
+pass. Where they disagree with the [second pass](#second-pass-2026-12-04),
+the second pass is current.
+
+## Second pass (2026-12-04)
+
+What the second pass added. Numbers are from the RX 9070 XT, release build;
+captures are in the git-ignored `captures/`. [HANDOFF.md](../HANDOFF.md)
+records which pieces were checked how.
+
+- **M1.** Sampled-only textures created with `TextureUsage::UPLOADED` (every
+  material, landscape and overlay texture) are placed in shared 64 MiB heaps
+  that are not zeroed, small ones at 4 KiB alignment (`tarn_rhi::memory`).
+  71 textures sit in 7 heaps, 375 of 448 MiB used. The image is unchanged
+  (difference 1.6/255, the same as two runs of the old build). Render
+  targets, storage textures and buffers stay committed, because some rely on
+  starting at zero. The egui overlay (Tab) replaces the title-bar readout. A
+  pass-constant guard skips a draw whose shader on disk expects more
+  constants than the build provides, instead of faulting the GPU. Still not
+  run under the debug layer.
+- **M2.** `tarn_graph` now runs everything after lighting: FSR upscale, rain
+  and snow, depth of field, motion blur, the compare view, bloom, the
+  exposure meter and tonemap (6 passes, 12 transient textures served from 12
+  pooled GPU textures). Before lighting, the frame is still a fixed sequence.
+  Material textures are BC7/BC5 compressed and cached (208 MiB instead of
+  832 MiB for the ground). No visibility buffer, meshlets or GPU culling.
+- **M3.** HDR10 output (`r.hdr`).
+- **M4.** FSR Ray Regeneration as an opt-in denoiser (`r.ray_regeneration`).
+  Screenshots can be EXR (`--screenshot x.exr`). Split-screen compare
+  (`r.compare`): the right half is the reference path tracer at the same
+  camera, converging while the camera holds still. The reference's exposure
+  meter was fixed; it had been about three times too dark.
+- **M5.** Local lights with reservoir resampling (lanterns and a campfire at
+  night). Checkerboard tracing (`r.checkerboard`, on in the low preset):
+  trace time 1.57 → 1.22 ms, plus 0.05 ms to fill, difference 1.3/255. The
+  **world-space radiance cache was deliberately not built**: the user asked to
+  stay away from radiance caching until AMD's is no longer experimental, and
+  the hand-written hash grid was set aside with it.
+- **M6.** Night sky (moon and stars), volumetric fog with traced light shafts,
+  weather (clear to storm and snow, `weather`, J) and seasons (`time.day`, M).
+  The reference now **path traces the clouds** (`r.reference.clouds`, about
+  37 ms per sample under overcast). Compared with it, the real-time clouds'
+  undersides are too bright and too grey under overcast; the reference shows
+  darker, bluer bases.
+- **M7.** Geometric terrain LOD (coarse tiles at 2, 4, 8 and 16 samples with
+  skirts and a screen-space error rule), grass. Still 8 km and generated on
+  the CPU.
+- **M8.** Caustics, underwater with Snell's window, water in the reference
+  path tracer, and **water seen by real-time rays**: a reflected or bounced
+  ray that crosses a river, lake or the sea now sees the water's Fresnel
+  reflection and glow instead of the bed (+0.32 ms trace). **Interactive
+  ripples**: a 128 m wave-equation window follows the camera; R or
+  `water.stones` throws stones. The simulation is verified by difference
+  images at the impact point, but in clear shallow water the rings are faint
+  next to the caustics. **No waterfalls**: the hydrology deliberately trims
+  reaches steeper than about 22° (`trim_headwater`), so the generated world
+  has no falls to put them on.
+- **M9.** FSR Radiance Caching was integrated, hung the GPU on its first run,
+  and is now compiled out behind the off-by-default `radiance-cache` cargo
+  feature. Treat it as broken until proven otherwise.
+- **M10.** Anti-Lag 2 (`r.antilag`, reported available), egui composited as
+  frame generation's UI layer, and a pacing log (`app.pacing_log`). Ten
+  seconds at 1600 x 900 on a 360 Hz display: without frame generation, 159 fps
+  with p95 8.6 ms between presents; with it, 121 rendered and 243 displayed
+  per second, display intervals p50 2.8 ms, p95 5.6 ms, with 99 of 2424
+  frames held for three or more refreshes.
+- **M11.** Depth of field, motion blur, quality presets (`r.preset`), grass.
+  A shader test (`cargo test -p tarn_render --test shaders`) compiles every
+  shader. **Not built:** texture streaming. `cargo xtask check` cannot run in
+  full because clippy is not installed (`rustup component add clippy`);
+  formatting, tests and the documentation build are clean.
 
 Each milestone below has a **Result** paragraph saying what was built and
 where it departs from the plan. [11 As built](design/11-as-built.md) describes
@@ -417,16 +489,21 @@ follow the guide from install to a rendered landscape.
 
 In rough order of value for the look and the architecture:
 
-1. Grass and ground cover; the foreground is a flat textured carpet.
-2. Smoother LOD transitions (cross-fade), and a better mid-distance tree.
-3. FSR Ray Regeneration as the denoiser, then HDR output.
-4. Local lights with reservoir resampling, and a world-space radiance cache
+1. Verify under the D3D12 debug layer once Graphics Tools is installed, and
+   add DRED breadcrumbs so a GPU fault names the pass.
+2. Real-time cloud multiple scattering, which the path-traced clouds show to
+   be too bright under overcast.
+3. Smoother LOD transitions (cross-fade), and a better mid-distance tree.
+4. A radiance cache, once FSR Radiance Caching is no longer experimental
    (this is what would make the path-traced mode earn its name indoors).
-5. Water in the acceleration structure and the reference; underwater; caustics.
-6. The render graph, visibility buffer and GPU culling from the original
-   design, once scenes outgrow the CPU-culled path.
-7. Anti-Lag 2 and pacing validation for frame generation.
-8. Verify under the D3D12 debug layer once Graphics Tools is installed.
+5. The rest of the render graph (the passes before lighting), then the
+   visibility buffer, meshlets and GPU culling, once scenes outgrow the
+   CPU-culled path.
+6. GPU terrain generation and 16 km regions.
+7. Texture streaming, once textures no longer fit comfortably (today about
+   375 MiB of a 16 GB card).
+8. Waterfalls, which first need hydrology that keeps steep reaches; stronger
+   ripples in shallow water.
 
 ## Dependency order
 

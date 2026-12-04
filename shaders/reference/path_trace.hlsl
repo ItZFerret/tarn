@@ -5,15 +5,17 @@
 // sample per pixel to a running average.
 //
 // Water is found and crossed separately: see reference/water_path.hlsl.
+// Clouds are path traced too (p_trace_clouds): see reference/cloud_path.hlsl.
 #include "lighting/shade_hit.hlsl"
 #include "reference/water_path.hlsl"
+#include "reference/cloud_path.hlsl"
 
 cbuffer Pass : register(b2)
 {
     uint p_accumulation; // RWTexture2D<float4>, running average of radiance
     uint p_sample_index; // how many samples the average already holds
     uint p_max_bounces;
-    uint p_pad;
+    uint p_trace_clouds; // 1: path trace the clouds; 0: composite the real-time ones
     uint p_clouds;         // Texture2D<float4>, half resolution, or INVALID_INDEX
     uint p_cloud_distance; // Texture2D<float>, kilometers
     uint p_pad0;
@@ -45,37 +47,66 @@ void main(uint3 id : SV_DispatchThreadID)
     // How far the path has come, for the width of its footprint.
     float path_length = 0.0;
     float pixel_angle = 2.0 / (g_frame.proj[1][1] * g_frame.render_size.y);
-    for (uint bounce = 0; bounce <= p_max_bounces; bounce++)
+    bool trace_clouds = p_trace_clouds != 0;
+    // Surfaces (and water surfaces) visited, and scatterings in clouds.
+    uint bounce = 0;
+    uint cloud_events = 0;
+    while (bounce <= p_max_bounces)
     {
+        // Whether this is still the ray from the camera.
+        bool camera_ray = bounce == 0 && cloud_events == 0;
         HitInfo hit = trace_ray(origin, direction, 0.0, 1.0e7);
         WaterHit water = find_water(origin, direction, hit.hit ? hit.t : 1.0e7);
         float segment = water.found ? water.t : hit.t;
+
+        // A droplet in the way scatters the path somewhere else.
+        float cloud_t;
+        if (trace_clouds && !in_water && sample_cloud_collision(origin, direction, segment, rng, cloud_t))
+        {
+            if (cloud_events >= CLOUD_MAX_EVENTS)
+                break;
+            if (camera_ray)
+                primary_distance = cloud_t;
+            path_length += cloud_t;
+            origin += direction * cloud_t;
+            radiance += throughput * cloud_sun_light(origin, direction);
+            throughput *= CLOUD_ALBEDO;
+            direction = sample_cloud_phase(direction, rng);
+            only_water = false;
+            cloud_events++;
+            continue;
+        }
+
         if (in_water)
             travel_through_water(origin, direction, segment, fresh, radiance, throughput);
         path_length += segment;
-        if (bounce == 0)
+        if (camera_ray)
             primary_distance = water.found || hit.hit ? segment : -1.0;
         if (water.found)
         {
             fresh = water.fresh;
             float3 position = origin + direction * water.t;
             direction = cross_water_surface(position, direction, max(path_length * pixel_angle, 0.01), fresh, in_water, origin, rng);
+            bounce++;
             continue;
         }
         if (!hit.hit)
         {
             // The sun is sampled explicitly at every hit, so its disc only
             // counts when the camera looks straight at it (or at its
-            // reflection in water). The camera sees the full-detail clouds
-            // (composited below); other rays see the cloud panorama.
+            // reflection in water). Without traced clouds, the camera sees
+            // the full-detail real-time clouds (composited below) and other
+            // rays see the cloud panorama; with them, rays already went
+            // through the clouds and only the clear sky is left.
             if (in_water)
                 break; // lost in deep water: its glow is already counted
-            if (bounce == 0)
+            float3 sky = trace_clouds ? atmosphere_radiance(direction) : sky_radiance(direction);
+            if (camera_ray)
                 radiance += atmosphere_radiance(direction) + celestial_radiance(direction);
             else if (only_water)
-                radiance += throughput * (sky_radiance(direction) + celestial_radiance(direction));
+                radiance += throughput * (sky + celestial_radiance(direction));
             else
-                radiance += throughput * sky_radiance(direction);
+                radiance += throughput * sky;
             break;
         }
         only_water = false;
@@ -128,6 +159,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         origin = offset_ray_origin(surface.position, surface.geometric_normal);
         direction = next;
+        bounce++;
     }
 
     // Haze between the camera and the first surface. (The air is not path
@@ -135,10 +167,13 @@ void main(uint3 id : SV_DispatchThreadID)
     if (primary_distance >= 0.0)
         radiance = apply_aerial_perspective(radiance, uv, primary_distance);
 
-    // Clouds in front of whatever the camera ray reached. (Clouds are not
-    // path traced either; they come from the real-time cloud march.)
-    float4 clouds = clouds_in_front(p_clouds, p_cloud_distance, uv, primary_distance >= 0.0 ? primary_distance : 1.0e9);
-    radiance = radiance * clouds.a + clouds.rgb;
+    // Without traced clouds: the real-time clouds in front of whatever the
+    // camera ray reached.
+    if (!trace_clouds)
+    {
+        float4 clouds = clouds_in_front(p_clouds, p_cloud_distance, uv, primary_distance >= 0.0 ? primary_distance : 1.0e9);
+        radiance = radiance * clouds.a + clouds.rgb;
+    }
 
     float3 previous = p_sample_index == 0 ? 0.0 : accumulation[pixel].rgb;
     accumulation[pixel] = float4(lerp(previous, radiance, 1.0 / (p_sample_index + 1.0)), 1.0);

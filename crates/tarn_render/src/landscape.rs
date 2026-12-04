@@ -132,7 +132,7 @@ impl LandscapeSystem {
             n,
             n,
             Format::R32Float,
-            TextureUsage::SAMPLED,
+            TextureUsage::SAMPLED | TextureUsage::UPLOADED,
         ))?;
         device.upload_texture(heights, 0, 0, bytemuck::cast_slice(&landscape.heights))?;
         device.transition_texture(heights, ResourceState::ShaderRead);
@@ -142,7 +142,7 @@ impl LandscapeSystem {
             n,
             n,
             Format::Rgba8Unorm,
-            TextureUsage::SAMPLED,
+            TextureUsage::SAMPLED | TextureUsage::UPLOADED,
         ))?;
         device.upload_texture(masks, 0, 0, bytemuck::cast_slice(&landscape.masks))?;
         device.transition_texture(masks, ResourceState::ShaderRead);
@@ -216,7 +216,7 @@ impl LandscapeSystem {
                     n,
                     n,
                     Format::R32Float,
-                    TextureUsage::SAMPLED,
+                    TextureUsage::SAMPLED | TextureUsage::UPLOADED,
                 ))?;
                 device.upload_texture(texture, 0, 0, bytemuck::cast_slice(&levels))?;
                 device.transition_texture(texture, ResourceState::ShaderRead);

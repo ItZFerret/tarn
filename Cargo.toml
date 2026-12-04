@@ -19,6 +19,7 @@ tarn_scene = { path = "crates/tarn_scene" }
 tarn_asset = { path = "crates/tarn_asset" }
 tarn_terrain = { path = "crates/tarn_terrain" }
 tarn_fsr = { path = "crates/tarn_fsr" }
+tarn_graph = { path = "crates/tarn_graph" }
 tarn = { path = "tarn" }
 
 # Third-party crates.

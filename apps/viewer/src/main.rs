@@ -53,9 +53,12 @@ struct Settings {
     lighting: CVar<String>,
     denoise: CVar<bool>,
     ray_regeneration: CVar<bool>,
+    compare: CVar<bool>,
+    checkerboard: CVar<bool>,
     #[cfg(feature = "radiance-cache")]
     radiance_cache: CVar<bool>,
     reference_bounces: CVar<i32>,
+    reference_clouds: CVar<bool>,
     path_bounces: CVar<i32>,
     debug_view: CVar<i32>,
     upscaling: CVar<String>,
@@ -69,6 +72,7 @@ struct Settings {
     latitude: CVar<f32>,
     weather: CVar<String>,
     weather_auto: CVar<f32>,
+    stones: CVar<f32>,
     preset: CVar<String>,
     grass: CVar<bool>,
     fog_steps: CVar<i32>,
@@ -130,6 +134,16 @@ impl Settings {
                  reference (progressive path tracer)",
             ),
             denoise: cvars.register("r.denoise", true, "Denoise the hybrid integrator's output"),
+            checkerboard: cvars.register(
+                "r.checkerboard",
+                false,
+                "Trace every other pixel (alternating each frame) and fill in the rest",
+            ),
+            compare: cvars.register(
+                "r.compare",
+                false,
+                "Split screen: the right half shows the reference path tracer, converging while still",
+            ),
             ray_regeneration: cvars.register(
                 "r.ray_regeneration",
                 false,
@@ -145,6 +159,11 @@ impl Settings {
                 "r.pathtraced.bounces",
                 3,
                 "Surfaces a path visits after the one on screen in the pathtraced integrator",
+            ),
+            reference_clouds: cvars.register(
+                "r.reference.clouds",
+                true,
+                "Path trace the clouds in the reference renderer (off: composite the real-time ones)",
             ),
             reference_bounces: cvars.register(
                 "r.reference.bounces",
@@ -201,6 +220,11 @@ impl Settings {
                 String::from("fair"),
                 "clear | fair | cloudy | overcast | foggy | rain | storm | snow",
             ),
+            stones: cvars.register(
+                "water.stones",
+                0.0,
+                "Throw a stone into the water ahead of the camera every this many seconds (0 = never; R throws one)",
+            ),
             weather_auto: cvars.register(
                 "weather.auto",
                 0.0,
@@ -211,7 +235,8 @@ impl Settings {
                 String::new(),
                 concat!(
                     "Quality preset: low | medium | high | ultra; sets r.lighting, r.upscaling, ",
-                    "r.fog_steps, r.fog_shadows and r.grass (each can still be set after it)"
+                    "r.pathtraced.bounces, r.fog_steps, r.fog_shadows, r.grass and r.checkerboard ",
+                    "(each can still be set after it)"
                 ),
             ),
             grass: cvars.register("r.grass", true, "Grow grass on the landscape near the camera"),
@@ -420,6 +445,8 @@ impl Viewer {
         };
         renderer.settings.denoise = self.cvars.get(self.settings.denoise);
         renderer.settings.ray_regeneration = self.cvars.get(self.settings.ray_regeneration);
+        renderer.settings.compare = self.cvars.get(self.settings.compare);
+        renderer.settings.checkerboard = self.cvars.get(self.settings.checkerboard);
         #[cfg(feature = "radiance-cache")]
         {
             renderer.settings.radiance_cache = self.cvars.get(self.settings.radiance_cache);
@@ -435,6 +462,7 @@ impl Viewer {
         renderer.settings.path_bounces = self.cvars.get(self.settings.path_bounces).max(1) as u32;
         renderer.settings.reference_bounces =
             self.cvars.get(self.settings.reference_bounces).max(0) as u32;
+        renderer.settings.reference_clouds = self.cvars.get(self.settings.reference_clouds);
         renderer.settings.debug_view =
             debug_view_from_index(self.cvars.get(self.settings.debug_view));
         renderer.settings.exposure_ev = self.cvars.get(self.settings.exposure);
@@ -491,6 +519,14 @@ impl Viewer {
             && scene.tour.is_some()
             && self.options.camera.is_none();
         device.flush()?;
+        let memory = device.memory_stats();
+        info!(
+            textures = memory.textures,
+            heaps = memory.heaps,
+            used_mib = memory.used >> 20,
+            reserved_mib = memory.reserved >> 20,
+            "placed textures"
+        );
         info!(width, height, "viewer ready");
         Ok(Graphics { renderer, swapchain, generator, anti_lag, device, scene, window })
     }
@@ -586,6 +622,11 @@ impl Viewer {
         self.climate.apply(&mut renderer.environment, self.camera.position.y);
         if self.cvars.get(self.settings.animate) {
             scene.update(device, renderer, time)?;
+        }
+        let stones = self.cvars.get(self.settings.stones);
+        if stones > 0.0 && (time / stones).floor() != ((time - delta) / stones).floor() {
+            let ahead = self.camera.position + self.camera.forward() * 10.0;
+            renderer.drop_into_water(ahead, 0.4, 0.1);
         }
         let view = View { camera: self.camera, time, delta_time: delta };
         // The panel is laid out before rendering so that what it changes
@@ -886,6 +927,11 @@ impl ApplicationHandler for Viewer {
                             self.climate.calendar.season_name()
                         );
                     }
+                    KeyCode::KeyR => {
+                        // A stone, thrown into the water ten meters ahead.
+                        let ahead = self.camera.position + self.camera.forward() * 10.0;
+                        graphics.renderer.drop_into_water(ahead, 0.4, 0.1);
+                    }
                     KeyCode::KeyJ => {
                         let presets = &Weather::PRESETS;
                         let current = presets
@@ -998,6 +1044,7 @@ fn apply_preset(cvars: &mut CVars, settings: &Settings, preset: Preset) {
     cvars.set(settings.fog_steps, values.fog_steps as i32);
     cvars.set(settings.fog_shadows, values.fog_shadows);
     cvars.set(settings.grass, values.grass);
+    cvars.set(settings.checkerboard, values.checkerboard);
 }
 
 fn debug_view_from_index(index: i32) -> DebugView {

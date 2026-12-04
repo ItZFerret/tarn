@@ -1,12 +1,16 @@
-//! Post-processing: bloom, automatic exposure and the tone map.
+//! Post-processing: bloom, automatic exposure and the tone map, as passes of
+//! the frame's render graph (the bloom chain's textures are the graph's).
 //!
 //! The tone map writes whatever the output texture holds: sRGB-encoded SDR
 //! for an 8-bit texture, or HDR10 (Rec. 2020, PQ) for a
 //! [`Format::R10G10B10A2Unorm`] one, such as an HDR swapchain's back buffer
 //! (see [`Swapchain::set_hdr`](tarn_rhi::Swapchain::set_hdr)).
 
+use std::cell::Cell;
+
 use bytemuck::{Pod, Zeroable};
 use tarn_core::{Handle, Result};
+use tarn_graph::{Access, RenderGraph, TextureId};
 use tarn_rhi::*;
 use tarn_shader::ShaderDesc;
 
@@ -41,15 +45,8 @@ impl Default for AutoExposure {
     }
 }
 
-/// The post-processing chain's GPU resources.
+/// The post-processing chain's pipelines and the exposure meter.
 pub(crate) struct Post {
-    /// Progressively halved copies of the frame; `down[0]` is half size.
-    down: Vec<Handle<Texture>>,
-    /// The blur on the way back up; `up[i]` has the size of `down[i]`.
-    up: Vec<Handle<Texture>>,
-    sizes: Vec<(u32, u32)>,
-    width: u32,
-    height: u32,
     meter: Handle<Buffer>,
     meter_readback: Handle<Buffer>,
     /// Whether the meter has been written at least a few frames ago.
@@ -64,13 +61,23 @@ pub(crate) struct Post {
     tonemap_hdr: PipelineId,
 }
 
+/// What the post-processing passes work on.
+pub(crate) struct PostFrame<'a> {
+    /// The frame before bloom and tone mapping, at display resolution.
+    pub(crate) hdr: TextureId,
+    /// What `hdr` still has to be multiplied by (1 if it is already exposed).
+    pub(crate) exposure: f32,
+    /// Where the tone-mapped image goes; left ready to present.
+    pub(crate) output: TextureId,
+    /// The display size, in pixels.
+    pub(crate) size: (u32, u32),
+    /// Receives the texture behind `hdr` once the graph runs, for
+    /// [`Renderer::hdr_frame`](crate::Renderer::hdr_frame).
+    pub(crate) resolved_hdr: &'a Cell<Option<Handle<Texture>>>,
+}
+
 impl Post {
-    pub(crate) fn new(
-        device: &mut Device,
-        pipelines: &mut Pipelines,
-        width: u32,
-        height: u32,
-    ) -> Result<Self> {
+    pub(crate) fn new(device: &mut Device, pipelines: &mut Pipelines) -> Result<Self> {
         let downsample = pipelines.compute_with(
             device,
             ShaderDesc::compute("post/bloom.hlsl").define("BLOOM_DOWNSAMPLE", "1"),
@@ -93,12 +100,7 @@ impl Post {
             4,
             BufferUsage::READBACK,
         ))?;
-        let mut post = Self {
-            down: Vec::new(),
-            up: Vec::new(),
-            sizes: Vec::new(),
-            width: 0,
-            height: 0,
+        Ok(Self {
             meter,
             meter_readback,
             meter_frames: 0,
@@ -108,39 +110,7 @@ impl Post {
             meter_pipeline,
             tonemap,
             tonemap_hdr,
-        };
-        post.resize(device, width, height)?;
-        Ok(post)
-    }
-
-    /// The display size the chain was last sized for.
-    pub(crate) fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    /// Recreates the bloom textures for a new display size.
-    pub(crate) fn resize(&mut self, device: &mut Device, width: u32, height: u32) -> Result<()> {
-        for texture in self.down.drain(..).chain(self.up.drain(..)) {
-            device.destroy_texture(texture);
-        }
-        self.sizes.clear();
-        (self.width, self.height) = (width, height);
-        let usage = TextureUsage::SAMPLED | TextureUsage::STORAGE;
-        let (mut w, mut h) = (width, height);
-        for level in 0..BLOOM_LEVELS {
-            (w, h) = ((w / 2).max(1), (h / 2).max(1));
-            self.sizes.push((w, h));
-            for (list, kind) in [(&mut self.down, "down"), (&mut self.up, "up")] {
-                list.push(device.create_texture(&TextureDesc::new_2d(
-                    &format!("bloom {kind} {level}"),
-                    w,
-                    h,
-                    Format::Rgba16Float,
-                    usage,
-                ))?);
-            }
-        }
-        Ok(())
+        })
     }
 
     /// The exposure value (EV100) to render this frame with: the manual
@@ -184,30 +154,27 @@ impl Post {
         Ok(adapted)
     }
 
-    /// Runs the chain: blurs `hdr` for bloom, meters it, and writes the
-    /// tone-mapped result to `output`, leaving it ready to present.
-    /// `exposure` is what `hdr` still has to be multiplied by (1 if it is
-    /// already exposed).
-    pub(crate) fn run(
+    /// Adds bloom, the exposure meter and the tone map to `graph`.
+    pub(crate) fn add_passes<'a>(
         &mut self,
-        device: &mut Device,
-        pipelines: &Pipelines,
-        settings: &RenderSettings,
-        hdr: Handle<Texture>,
-        exposure: f32,
-        output: Handle<Texture>,
-    ) -> Result<()> {
-        let bloom = self.bloom(device, pipelines, hdr)?;
-        self.meter(device, pipelines)?;
-        self.tonemap(device, pipelines, settings, [hdr, bloom], exposure, output)
+        graph: &mut RenderGraph<'a, Device>,
+        pipelines: &'a Pipelines,
+        settings: &'a RenderSettings,
+        frame: PostFrame<'a>,
+    ) {
+        let bloom = self.add_bloom(graph, pipelines, &frame);
+        self.add_meter(graph, pipelines, bloom.metered, frame.exposure);
+        self.add_tonemap(graph, pipelines, settings, [frame.hdr, bloom.result], &frame);
     }
 
-    fn bloom(
-        &mut self,
-        device: &mut Device,
-        pipelines: &Pipelines,
-        hdr: Handle<Texture>,
-    ) -> Result<Handle<Texture>> {
+    /// Blurs `frame.hdr` by halving it [`BLOOM_LEVELS`] times and blending
+    /// back up, all in one pass.
+    fn add_bloom<'a>(
+        &self,
+        graph: &mut RenderGraph<'a, Device>,
+        pipelines: &'a Pipelines,
+        frame: &PostFrame<'_>,
+    ) -> BloomTextures {
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
         struct Pass {
@@ -218,81 +185,124 @@ impl Post {
             inv_source: [f32; 2],
             inv_output: [f32; 2],
         }
-        let scope = device.begin_scope("Bloom");
-        let inverse = |(w, h): (u32, u32)| [1.0 / w as f32, 1.0 / h as f32];
-
-        let mut source = hdr;
-        let mut source_size = (self.width, self.height);
-        for level in 0..BLOOM_LEVELS {
-            let (target, size) = (self.down[level], self.sizes[level]);
-            device.read_textures(&[source]);
-            device.write_textures(&[target]);
-            device.set_pass_constants(&Pass {
-                source: device.texture_srv(source),
-                other: u32::MAX,
-                output: device.texture_uav(target, 0),
-                first: u32::from(level == 0),
-                inv_source: inverse(source_size),
-                inv_output: inverse(size),
-            })?;
-            device.dispatch_2d(pipelines.get(self.downsample), size.0, size.1, 8);
-            (source, source_size) = (target, size);
+        let usage = TextureUsage::SAMPLED | TextureUsage::STORAGE;
+        let level_texture = |graph: &mut RenderGraph<'a, Device>, kind: &str, level, (w, h)| {
+            let name = format!("bloom {kind} {level}");
+            graph.create_texture(TextureDesc::new_2d(&name, w, h, Format::Rgba16Float, usage))
+        };
+        // `down[0]` is half size; `up[i]` has the size of `down[i]`.
+        let mut sizes = Vec::with_capacity(BLOOM_LEVELS);
+        let (mut w, mut h) = frame.size;
+        for _ in 0..BLOOM_LEVELS {
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+            sizes.push((w, h));
         }
+        let down: Vec<TextureId> = (0..BLOOM_LEVELS)
+            .map(|level| level_texture(graph, "down", level, sizes[level]))
+            .collect();
+        let up: Vec<TextureId> = (0..BLOOM_LEVELS - 1)
+            .map(|level| level_texture(graph, "up", level, sizes[level]))
+            .collect();
+        let result = BloomTextures { result: up[0], metered: down[3] };
 
-        // Back up: each level blends its own detail with the blur below it.
-        for level in (0..BLOOM_LEVELS - 1).rev() {
-            let (target, size) = (self.up[level], self.sizes[level]);
-            device.read_textures(&[source, self.down[level]]);
-            device.write_textures(&[target]);
-            device.set_pass_constants(&Pass {
-                source: device.texture_srv(source),
-                other: device.texture_srv(self.down[level]),
-                output: device.texture_uav(target, 0),
-                first: 0,
-                inv_source: inverse(source_size),
-                inv_output: inverse(size),
-            })?;
-            device.dispatch_2d(pipelines.get(self.upsample), size.0, size.1, 8);
-            (source, source_size) = (target, size);
+        let mut pass = graph.pass("Bloom").read(frame.hdr);
+        for &texture in down.iter().chain(&up) {
+            pass = pass.write(texture);
         }
-        device.read_textures(&[source]);
-        device.end_scope(scope);
-        Ok(source)
+        let (hdr, size) = (frame.hdr, frame.size);
+        let (downsample, upsample) = (self.downsample, self.upsample);
+        pass.run(move |pass| {
+            let hdr = pass.texture(hdr);
+            let down: Vec<_> = down.iter().map(|&id| pass.texture(id)).collect();
+            let up: Vec<_> = up.iter().map(|&id| pass.texture(id)).collect();
+            let device = pass.backend();
+            let inverse = |(w, h): (u32, u32)| [1.0 / w as f32, 1.0 / h as f32];
+            let mut source = hdr;
+            let mut source_size = size;
+            for level in 0..BLOOM_LEVELS {
+                let (target, size) = (down[level], sizes[level]);
+                device.read_textures(&[source]);
+                device.write_textures(&[target]);
+                device.set_pass_constants(&Pass {
+                    source: device.texture_srv(source),
+                    other: u32::MAX,
+                    output: device.texture_uav(target, 0),
+                    first: u32::from(level == 0),
+                    inv_source: inverse(source_size),
+                    inv_output: inverse(size),
+                })?;
+                device.dispatch_2d(pipelines.get(downsample), size.0, size.1, 8);
+                (source, source_size) = (target, size);
+            }
+            // Back up: each level blends its own detail with the blur below it.
+            for level in (0..BLOOM_LEVELS - 1).rev() {
+                let (target, size) = (up[level], sizes[level]);
+                device.read_textures(&[source, down[level]]);
+                device.write_textures(&[target]);
+                device.set_pass_constants(&Pass {
+                    source: device.texture_srv(source),
+                    other: device.texture_srv(down[level]),
+                    output: device.texture_uav(target, 0),
+                    first: 0,
+                    inv_source: inverse(source_size),
+                    inv_output: inverse(size),
+                })?;
+                device.dispatch_2d(pipelines.get(upsample), size.0, size.1, 8);
+                (source, source_size) = (target, size);
+            }
+            Ok(())
+        });
+        result
     }
 
-    fn meter(&mut self, device: &mut Device, pipelines: &Pipelines) -> Result<()> {
+    /// Meters `input`, a blurred level about 1/16 of the frame: 32 x 18
+    /// samples of it see everything. `exposure` is what the frame still has
+    /// to be multiplied by.
+    fn add_meter<'a>(
+        &mut self,
+        graph: &mut RenderGraph<'a, Device>,
+        pipelines: &'a Pipelines,
+        input: TextureId,
+        exposure: f32,
+    ) {
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
         struct Pass {
             input: u32,
             output: u32,
-            _pad: [u32; 2],
+            remaining_exposure: f32,
+            _pad: u32,
         }
-        // A level about 1/16 of the frame: already blurred, so 32 x 18
-        // samples of it see everything.
-        let input = self.down[3];
-        device.read_textures(&[input]);
-        device.transition_buffer(self.meter, ResourceState::UnorderedAccess);
-        device.set_pass_constants(&Pass {
-            input: device.texture_srv(input),
-            output: device.buffer_uav(self.meter),
-            _pad: [0; 2],
-        })?;
-        device.dispatch(pipelines.get(self.meter_pipeline), [1, 1, 1]);
-        device.copy_buffer(self.meter, 0, self.meter_readback, 0, 4);
+        let meter = graph.import_buffer("exposure meter", self.meter);
+        let (readback, pipeline) = (self.meter_readback, self.meter_pipeline);
+        // (The readback buffer is not the graph's: it never leaves the
+        // copy-destination state.)
+        graph.pass("Exposure meter").read(input).buffer(meter, Access::Write).run(move |pass| {
+            let (input, meter) = (pass.texture(input), pass.buffer(meter));
+            let device = pass.backend();
+            device.set_pass_constants(&Pass {
+                input: device.texture_srv(input),
+                output: device.buffer_uav(meter),
+                remaining_exposure: exposure,
+                _pad: 0,
+            })?;
+            device.dispatch(pipelines.get(pipeline), [1, 1, 1]);
+            device.copy_buffer(meter, 0, readback, 0, 4);
+            Ok(())
+        });
         self.meter_frames = self.meter_frames.saturating_add(1);
-        Ok(())
     }
 
-    fn tonemap(
-        &mut self,
-        device: &mut Device,
-        pipelines: &Pipelines,
-        settings: &RenderSettings,
-        [hdr, bloom]: [Handle<Texture>; 2],
-        exposure: f32,
-        output: Handle<Texture>,
-    ) -> Result<()> {
+    /// Tone-maps `hdr` plus `bloom` into `frame.output` and leaves it ready
+    /// to present.
+    fn add_tonemap<'a>(
+        &self,
+        graph: &mut RenderGraph<'a, Device>,
+        pipelines: &'a Pipelines,
+        settings: &'a RenderSettings,
+        [hdr, bloom]: [TextureId; 2],
+        frame: &PostFrame<'a>,
+    ) {
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
         struct Pass {
@@ -308,29 +318,44 @@ impl Post {
             peak: f32,
             _pad2: [f32; 2],
         }
-        let scope = device.begin_scope("Tonemap");
-        let hdr_output = device.texture_desc(output).format == Format::R10G10B10A2Unorm;
-        let pipeline = if hdr_output { self.tonemap_hdr } else { self.tonemap };
-        let debugging = settings.debug_view != crate::DebugView::None;
-        device.read_textures(&[hdr, bloom]);
-        device.bind_render_targets(&[ColorTarget::load(output)], None);
-        device.set_pass_constants(&Pass {
-            input: device.texture_srv(hdr),
-            bloom: device.texture_srv(bloom),
-            tonemap: u32::from(!debugging),
-            _pad: 0,
-            saturation: settings.saturation,
-            contrast: settings.contrast,
-            bloom_strength: if debugging { 0.0 } else { settings.bloom },
-            exposure,
-            paper_white: settings.hdr.paper_white.max(1.0),
-            peak: settings.hdr.peak.max(settings.hdr.paper_white),
-            _pad2: [0.0; 2],
-        })?;
-        device.bind_pipeline(pipelines.get(pipeline));
-        device.draw(3, 1);
-        device.transition_texture(output, ResourceState::Present);
-        device.end_scope(scope);
-        Ok(())
+        let (output, exposure, resolved_hdr) = (frame.output, frame.exposure, frame.resolved_hdr);
+        let (sdr_pipeline, hdr_pipeline) = (self.tonemap, self.tonemap_hdr);
+        graph.pass("Tonemap").read(hdr).read(bloom).texture(output, Access::RenderTarget).run(
+            move |pass| {
+                let (hdr, bloom, output) =
+                    (pass.texture(hdr), pass.texture(bloom), pass.texture(output));
+                resolved_hdr.set(Some(hdr));
+                let device = pass.backend();
+                let hdr_output = device.texture_desc(output).format == Format::R10G10B10A2Unorm;
+                let pipeline = if hdr_output { hdr_pipeline } else { sdr_pipeline };
+                let debugging = settings.debug_view != crate::DebugView::None;
+                device.bind_render_targets(&[ColorTarget::load(output)], None);
+                device.set_pass_constants(&Pass {
+                    input: device.texture_srv(hdr),
+                    bloom: device.texture_srv(bloom),
+                    tonemap: u32::from(!debugging),
+                    _pad: 0,
+                    saturation: settings.saturation,
+                    contrast: settings.contrast,
+                    bloom_strength: if debugging { 0.0 } else { settings.bloom },
+                    exposure,
+                    paper_white: settings.hdr.paper_white.max(1.0),
+                    peak: settings.hdr.peak.max(settings.hdr.paper_white),
+                    _pad2: [0.0; 2],
+                })?;
+                device.bind_pipeline(pipelines.get(pipeline));
+                device.draw(3, 1);
+                device.transition_texture(output, ResourceState::Present);
+                Ok(())
+            },
+        );
     }
+}
+
+/// The bloom chain's textures that later passes read.
+struct BloomTextures {
+    /// The finished blur, at half the display size.
+    result: TextureId,
+    /// A level about 1/16 of the frame, for the exposure meter.
+    metered: TextureId,
 }

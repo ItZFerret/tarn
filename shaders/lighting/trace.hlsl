@@ -18,11 +18,18 @@
 // gi/radiance_cache_resolve.hlsl adds the cache's answer to the signals once
 // the SDK has run. See gi/radiance_cache.hlsl.
 //
+// Water is not in the acceleration structure; rays find it the way the
+// reference renderer's do (reference/water_path.hlsl) and end there.
+//
+// With checkerboard tracing (RenderSettings::checkerboard) only every other
+// pixel is traced; lighting/checkerboard_fill.hlsl fills in the others.
+//
 // The three noisy signals are written "demodulated" (without the surface's
 // own albedo) so the denoiser can blur lighting without blurring texture
 // detail. lighting/composite.hlsl multiplies the albedo back in.
 #include "geometry/gbuffer_output.hlsl"
 #include "lighting/shade_hit.hlsl"
+#include "reference/water_path.hlsl"
 #include "gi/path.hlsl"
 #include "gi/radiance_cache.hlsl"
 
@@ -38,7 +45,7 @@ cbuffer Pass : register(b2)
     uint p_bounces;        // surfaces a path visits after the one on screen, at least 1
     uint p_cache_diffuse;  // RWTexture2D<float4>, the diffuse path's cache query: rgb = weight, a = slot or -1
     uint p_cache_specular; // RWTexture2D<float4>, the same for the specular path
-    uint p_pad0;
+    uint p_checkerboard;   // 1: trace every other pixel (lighting/checkerboard_fill.hlsl fills the rest)
     uint p_pad1;
     uint p_pad2;
     RadianceCacheBindings p_cache;
@@ -101,6 +108,21 @@ float3 trace_radiance(float3 origin, float3 direction, float pdf, float spread_l
     for (uint bounce = 0; bounce < max(p_bounces, 1); bounce++)
     {
         HitInfo hit = trace_ray(origin, direction, 0.0, 1.0e6);
+        // Rivers, lakes and the sea are not in the acceleration structure;
+        // a ray from above that meets them first ends there.
+        if (above_water(origin))
+        {
+            // (A shorter, coarser search for rivers and lakes than the
+            // reference's: real-time rays mostly need nearby water.)
+            WaterHit water = find_water_within(origin, direction, hit.hit ? hit.t : 1.0e6, 20, 1200.0);
+            if (water.found)
+            {
+                if (bounce == 0)
+                    distance = water.t;
+                radiance += throughput * water_seen_by_ray(origin + direction * water.t, direction, water.t, water.fresh);
+                break;
+            }
+        }
         if (bounce == 0)
             distance = hit.t;
         if (!hit.hit)
@@ -193,6 +215,10 @@ void main(uint3 id : SV_DispatchThreadID)
         store_handover(p_cache_specular, pixel, no_handover);
         return;
     }
+
+    // Checkerboard tracing: every other pixel, alternating each frame.
+    if (p_checkerboard != 0 && ((pixel.x + pixel.y + g_frame.frame_index) & 1) != 0)
+        return;
 
     Rng rng = rng_init(pixel, g_frame.frame_index);
     float3 to_camera = g_frame.camera_position.xyz - surface.position;

@@ -147,7 +147,7 @@ impl Overlay {
                         width as u32,
                         height as u32,
                         Format::Rgba8Unorm,
-                        TextureUsage::SAMPLED,
+                        TextureUsage::SAMPLED | TextureUsage::UPLOADED,
                     ))?;
                     OverlayTexture { texture, pixels: patch, width }
                 }

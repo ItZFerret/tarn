@@ -106,8 +106,8 @@ impl Sampler {
     }
 }
 
-/// Records presentation pacing over a run: see the
-/// [module documentation](self).
+/// Records presentation pacing over a run (what it measures is described at
+/// the top of `crates/tarn_fsr/src/pacing.rs`).
 ///
 /// Create it once the run has settled (after loading and the first frames,
 /// whose hitches would otherwise dominate), call

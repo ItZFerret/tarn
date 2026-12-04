@@ -135,6 +135,28 @@ float3 shade_water_from_below(WaterPoint water, WaterScreen screen, float3 view)
     return lerp(window, water_body, fresnel);
 }
 
+// How much the interactive ripples (water/ripples.hlsl) tilt the water at
+// world `xz`, as the change in the normal's x and z. Zero outside their
+// window.
+float2 water_ripple_slope(float2 xz)
+{
+    if (g_frame.ripple_heights == INVALID_INDEX)
+        return 0.0;
+    float4 window = g_frame.ripple_window;
+    float2 uv = (xz - window.xy) / window.z;
+    if (any(uv <= 0.0) || any(uv >= 1.0))
+        return 0.0;
+    Texture2D<float> heights = ResourceDescriptorHeap[g_frame.ripple_heights];
+    float texel = 1.0 / window.w;
+    float cell = window.z / window.w;
+    float left = heights.SampleLevel(g_linear_clamp, uv - float2(texel, 0.0), 0.0);
+    float right = heights.SampleLevel(g_linear_clamp, uv + float2(texel, 0.0), 0.0);
+    float down = heights.SampleLevel(g_linear_clamp, uv - float2(0.0, texel), 0.0);
+    float up = heights.SampleLevel(g_linear_clamp, uv + float2(0.0, texel), 0.0);
+    // The normal of a height field h is (-dh/dx, 1, -dh/dz).
+    return -float2(right - left, up - down) / (2.0 * cell);
+}
+
 // Radiance (nits) leaving the water toward the camera at `pixel`.
 float3 shade_water(WaterPoint water, WaterScreen screen, float2 pixel)
 {
@@ -155,6 +177,7 @@ float3 shade_water(WaterPoint water, WaterScreen screen, float2 pixel)
     // distance, where they are far smaller than a pixel).
     float3 normal = water.normal;
     float2 ripples = rain_ripples(water.position.xz) * saturate(1.0 - view_distance / 120.0);
+    ripples += water_ripple_slope(water.position.xz);
     normal = normalize(normal + float3(ripples.x, 0.0, ripples.y));
     // A normal tilted away from the viewer would reflect what is under the
     // water; lean it back until it faces them.

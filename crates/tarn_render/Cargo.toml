@@ -12,6 +12,7 @@ tarn_rhi.workspace = true
 tarn_shader.workspace = true
 tarn_scene.workspace = true
 tarn_fsr.workspace = true
+tarn_graph.workspace = true
 bytemuck.workspace = true
 egui.workspace = true
 tracing.workspace = true

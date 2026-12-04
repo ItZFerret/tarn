@@ -33,10 +33,12 @@ the subsystem:
 
 | Prefix | Subsystem |
 | --- | --- |
-| `app.` | The application: window, scene, guided flight |
-| `r.` | Rendering: lighting mode, upscaling, frame generation, exposure, debug views |
-| `sun.`, `sky.`, `clouds.` | Time of day and weather |
-| `ocean.` | The sea: level, wind, wave shape |
+| `app.` | The application: window, scene, guided flight, settings panel |
+| `r.` | Rendering: lighting mode, upscaling, frame generation, exposure, debug views, presets |
+| `time.`, `world.` | Hour, day of the year (the season), latitude |
+| `weather` | The weather now, and `weather.auto` to let it change by itself |
+| `ocean.`, `water.` | The sea's level and wave shape; stones thrown into the water |
+| `asset.` | Asset loading (texture compression) |
 
 [The demo](02-the-demo.md) lists the ones worth playing with.
 

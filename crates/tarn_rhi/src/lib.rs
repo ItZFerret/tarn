@@ -60,6 +60,7 @@ mod commands;
 mod descriptors;
 mod device;
 mod format;
+mod memory;
 mod pipeline;
 mod raytracing;
 mod resource;
@@ -70,6 +71,7 @@ mod util;
 pub use commands::{ColorTarget, DepthTarget};
 pub use device::{AGILITY_SDK_VERSION, Buffer, Caps, Device, DeviceDesc, Pipeline, Texture};
 pub use format::Format;
+pub use memory::MemoryStats;
 pub use pipeline::ROOT_CONSTANT_COUNT;
 pub use raytracing::{BlasGeometry, Tlas, TlasInstance};
 pub use resource::{
