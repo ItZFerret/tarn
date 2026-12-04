@@ -51,8 +51,6 @@ pub(crate) struct Panel<'a> {
     pub(crate) hdr: bool,
     /// Where screenshots go; the panel's button asks for one.
     pub(crate) screenshots: &'a mut Screenshots,
-    /// What a screenshot saves.
-    pub(crate) screenshot_format: &'a mut screenshots::Format,
 }
 
 /// What egui produced for one frame, ready for [`Renderer::render_overlay`].
@@ -314,15 +312,8 @@ fn contents(
 
 /// The wind: the weather's, or set by hand.
 fn screenshot_settings(ui: &mut egui::Ui, panel: &mut Panel<'_>) {
-    let format = &mut *panel.screenshot_format;
-    egui::ComboBox::from_label("saves").selected_text(format.label()).show_ui(ui, |ui| {
-        for choice in screenshots::Format::ALL {
-            ui.selectable_value(format, choice, choice.label());
-        }
-    });
-    if format.exr() {
-        ui.weak("Raw: linear HDR in nits, before bloom and tone mapping (motion blur and depth of field included).");
-    }
+    let (width, height) = screenshots::SIZE;
+    ui.weak(format!("PNG rendered at up to {width} x {height} (4K), without the panel."));
     ui.weak(format!("Into {}", panel.screenshots.folder().display()));
     if ui.button("Open folder").clicked() {
         panel.screenshots.open_folder();

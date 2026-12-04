@@ -107,7 +107,6 @@ struct Settings {
     antilag: CVar<bool>,
     pacing_log: CVar<bool>,
     pacing_warmup: CVar<f32>,
-    screenshot_format: CVar<String>,
     screenshot_folder: CVar<String>,
 }
 
@@ -296,14 +295,6 @@ impl Settings {
                 "r.motion_blur",
                 0.5,
                 "Motion blur: fraction of the frame the shutter is open (0 = off)",
-            ),
-            screenshot_format: cvars.register(
-                "app.screenshot.format",
-                "both".to_string(),
-                concat!(
-                    "What F12 saves: png (the picture as shown) | exr (raw: linear HDR in nits, ",
-                    "before bloom and tone mapping) | both"
-                ),
             ),
             screenshot_folder: cvars.register(
                 "app.screenshot.folder",
@@ -757,9 +748,6 @@ impl Viewer {
                 let shown = self.pending_scene.clone().unwrap_or_else(|| current.clone());
                 let mut scene_name = shown.clone();
                 let mut generate = false;
-                let mut screenshot_format =
-                    screenshots::Format::parse(&self.cvars.get(self.settings.screenshot_format))
-                        .unwrap_or(screenshots::Format::Both);
                 let mut panel = Panel {
                     scene: &mut scene_name,
                     loading: self.pending_scene.is_some(),
@@ -787,11 +775,9 @@ impl Viewer {
                     timings: device.gpu_timings(),
                     hdr: swapchain.is_hdr(),
                     screenshots: &mut self.screenshots,
-                    screenshot_format: &mut screenshot_format,
                 };
                 let frame = overlay.run(window, &mut panel);
                 self.cvars.set(self.settings.time_speed, time_speed);
-                self.cvars.set(self.settings.screenshot_format, screenshot_format.name().to_owned());
                 // A scene picked from the list; a freshly generated one
                 // reloads even if a generated scene is showing.
                 if scene_name != shown {
@@ -809,12 +795,18 @@ impl Viewer {
             }
             None => None,
         };
-        renderer.render(device, &view, swapchain.current())?;
-        // A screenshot leaves the panel out: this one frame is drawn without
-        // it (egui's texture changes still go through).
+        // A screenshot is rendered at 4K on its own, before this frame. With
+        // frame generation it is this frame instead, drawn without the panel
+        // (egui's texture changes still go through).
         let shooting = std::mem::take(&mut self.screenshots.requested);
+        let on_screen = shooting && generator.is_some();
+        if shooting && !on_screen {
+            let captured = render_screenshot(device, renderer, &view, swapchain.size())?;
+            self.screenshots.save(captured);
+        }
+        renderer.render(device, &view, swapchain.current())?;
         if let Some(frame) = &overlay_frame {
-            let primitives: &[_] = if shooting { &[] } else { &frame.primitives };
+            let primitives: &[_] = if on_screen { &[] } else { &frame.primitives };
             let (textures, scale) = (&frame.textures, frame.pixels_per_point);
             match generator {
                 // With frame generation the panel goes into a layer of its
@@ -835,35 +827,10 @@ impl Viewer {
             generator.prepare(device, frame.as_ref())?;
         }
 
-        if shooting {
-            let format =
-                screenshots::Format::parse(&self.cvars.get(self.settings.screenshot_format))
-                    .unwrap_or(screenshots::Format::Both);
-            let png = if format.png() {
-                let (width, height) = swapchain.size();
-                let mut pixels = device.read_texture(swapchain.current())?;
-                if swapchain.is_hdr() {
-                    hdr10_to_srgb(&mut pixels, renderer.settings.hdr.paper_white);
-                }
-                Some((width, height, pixels))
-            } else {
-                None
-            };
-            // The raw frame: the HDR image the tone mapper read.
-            let exr = match renderer.hdr_frame() {
-                Some((hdr, to_nits)) if format.exr() => {
-                    let desc = device.texture_desc(hdr);
-                    let (width, height, texture_format) = (desc.width, desc.height, desc.format);
-                    if texture_format == Format::Rgba16Float {
-                        Some((width, height, device.read_texture(hdr)?, to_nits))
-                    } else {
-                        warn!(?texture_format, "the HDR frame is not RGBA16F; no EXR saved");
-                        None
-                    }
-                }
-                _ => None,
-            };
-            self.screenshots.save(screenshots::Captured { png, exr });
+        if on_screen {
+            let (width, height) = swapchain.size();
+            let pixels = device.read_texture(swapchain.current())?;
+            self.screenshots.save(screenshots::Captured { width, height, pixels });
         }
 
         self.frames += 1;
@@ -875,7 +842,7 @@ impl Viewer {
                 Some((hdr, to_nits)) if is_exr => {
                     let (width, height) = swapchain.size();
                     let pixels = device.read_texture(hdr)?;
-                    save_exr(path, width, height, &pixels, to_nits, false)?;
+                    save_exr(path, width, height, &pixels, to_nits)?;
                 }
                 _ => {
                     let (width, height) = swapchain.size();
@@ -1372,16 +1339,13 @@ fn debug_view_from_index(index: i32) -> DebugView {
     }
 }
 
-/// Saves half-float RGBA `pixels` as a 32-bit float EXR, color scaled to
-/// nits by `to_nits`. The renderer keeps its own data in alpha; `opaque`
-/// writes 1 there instead, as image editors expect of a picture.
+/// Saves 16-bit float RGBA pixels as an OpenEXR file, in nits.
 fn save_exr(
     path: &Path,
     width: u32,
     height: u32,
     pixels: &[u8],
     to_nits: f32,
-    opaque: bool,
 ) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -1393,18 +1357,55 @@ fn save_exr(
         .enumerate()
         .map(|(index, bytes)| {
             let value = half_to_f32(u16::from_le_bytes(*bytes));
-            // Color is scaled to nits; alpha stays as it is unless opaque.
-            match index % 4 {
-                3 if opaque => 1.0,
-                3 => value,
-                _ => value * to_nits,
-            }
+            // Color is scaled to nits; alpha stays as it is.
+            if index % 4 == 3 { value } else { value * to_nits }
         })
         .collect();
     let image = image::Rgba32FImage::from_raw(width, height, values)
         .ok_or("the frame's pixel data does not match its size")?;
     image.save(path)?;
     Ok(())
+}
+
+/// Renders `view` at screenshot size (4K for a 16:9 window) into a texture of
+/// its own, letting the renderer's histories settle at that size first, and
+/// reads it back; then returns the renderer to `window`'s size. The output is
+/// 8-bit sRGB even with HDR10 on screen: the tone mapper picks by target.
+fn render_screenshot(
+    device: &mut Device,
+    renderer: &mut Renderer,
+    view: &View,
+    window: (u32, u32),
+) -> Result<screenshots::Captured, Box<dyn Error>> {
+    tarn::profile_scope!("render_screenshot");
+    let started = Instant::now();
+    let (width, height) = screenshots::size_for(window);
+    use tarn::rhi::{TextureDesc, TextureUsage};
+    let target = device.create_texture(&TextureDesc::new_2d(
+        "screenshot",
+        width,
+        height,
+        Format::Rgba8Unorm,
+        TextureUsage::RENDER_TARGET,
+    ))?;
+    renderer.resize(width, height);
+    let mut rendered = || -> Result<Vec<u8>, Box<dyn Error>> {
+        // The same view every frame: the camera holds still and time stops,
+        // so FSR and the denoiser accumulate one picture.
+        for frame in 0..screenshots::SETTLE_FRAMES {
+            renderer.render(device, view, target)?;
+            if frame + 1 < screenshots::SETTLE_FRAMES {
+                device.submit()?;
+            }
+        }
+        Ok(device.read_texture(target)?)
+    };
+    let pixels = rendered();
+    renderer.resize(window.0, window.1);
+    device.destroy_texture(target);
+    let pixels = pixels?;
+    info!(width, height, seconds = started.elapsed().as_secs_f32(), "rendered a screenshot");
+    Ok(screenshots::Captured { width, height, pixels })
 }
 
 /// Converts an IEEE half-precision float to single precision.

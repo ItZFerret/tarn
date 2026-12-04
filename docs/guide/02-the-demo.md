@@ -166,26 +166,23 @@ bed outshine them.
 
 ## Screenshots
 
-`F12`, or **Screenshot** in the panel, saves the frame on screen, without the
-panel, into a `Tarn` folder in your Pictures folder (wherever Windows keeps
-it, OneDrive included), named for the date and time:
-`tarn-2026-12-04-120121.png`. The panel's **Screenshots** section picks what
-is saved and opens the folder:
+`F12`, or **Screenshot** in the panel, saves a PNG into a `Tarn` folder in
+your Pictures folder (wherever Windows keeps it, OneDrive included), named
+for the date and time: `tarn-2026-12-04-124116.png`. The panel's
+**Screenshots** section shows the folder and the last result, and opens the
+folder. `app.screenshot.folder` saves somewhere else instead.
 
-| `app.screenshot.format` | Saves |
-| --- | --- |
-| `both` (default) | Both of the below, under the same name |
-| `png` | The picture as shown: 8-bit sRGB, after bloom and tone mapping |
-| `exr` | The raw frame: linear Rec. 709 color in nits, 32-bit float, before bloom and tone mapping (motion blur and depth of field, when on, are already in it) |
+A screenshot is rendered at 4K whatever the window's size: 3840 x 2160 for a
+16:9 window, the largest size of the window's shape that fits in that
+otherwise, and never smaller than the window. The renderer switches to that
+size for 32 frames of the same view, holding the camera and time still, so
+that FSR and the denoiser build up a full picture at the new size; it saves
+the last of them and switches back. The window stands still for about a
+second meanwhile and looks a little soft for a moment afterward, while the
+renderer settles at the window's size again. The panel is never in it.
 
-The raw EXR is for grading or tone mapping elsewhere. Its values are real
-luminances (a clear sky is a few thousand nits, the sun's disk millions), so
-an editor shows it as white until you lower its exposure. It is large: about
-16 bytes a pixel, some 130 MB at 4K, which a OneDrive-synced Pictures folder
-will upload. `app.screenshot.folder` saves somewhere else instead. With HDR10
-output the PNG is converted back to SDR, with `r.hdr.paper_white` as white.
-The files are written on a thread of their own, so the frame only stalls for
-reading the image back from the GPU.
+With frame generation on, the frame on screen is saved instead, at the
+window's size.
 
 For repeatable captures from the command line:
 

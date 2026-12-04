@@ -1,15 +1,16 @@
-//! Screenshots taken while flying around (F12, or the panel's button): the
-//! frame without the panel, saved to a folder in the user's Pictures (or
-//! `app.screenshot.folder`) as a PNG of what the screen shows, a raw EXR, or
-//! both.
+//! Screenshots taken while flying around (F12, or the panel's button):
+//! PNGs saved to a folder in the user's Pictures (or `app.screenshot.folder`).
 //!
-//! The raw image is the frame the tone mapper reads: upscaled, with motion
-//! blur and depth of field if they are on, but before bloom and tone mapping;
-//! linear Rec. 709 color in nits, as 32-bit floats, for grading or tone
-//! mapping elsewhere.
-//! The PNG is the finished 8-bit sRGB picture. Encoding and writing happen on
-//! a thread of their own so the viewer does not stall for them; only the
-//! read back from the GPU holds up a frame.
+//! A screenshot is not the frame on screen but a frame of its own, rendered
+//! at 4K (see [`size_for`]) without the panel: the renderer is switched to
+//! that size for [`SETTLE_FRAMES`] frames of the same view, so that FSR and
+//! the denoiser gather a full history at the new size, the last of them is
+//! read back, and the renderer goes back to the window's size. The window
+//! stands still meanwhile, for a second or so. With frame generation on, the
+//! frame on screen is saved instead (rendering frames it does not see is
+//! untried).
+//!
+//! Encoding and writing happen on a thread of their own.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -17,58 +18,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use tracing::{info, warn};
 
-/// What a screenshot saves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format {
-    /// The finished picture, 8-bit sRGB.
-    Png,
-    /// The raw frame: linear HDR in nits before bloom and tone mapping.
-    Exr,
-    /// Both, under the same name.
-    Both,
+/// The size screenshots are rendered at, for a 16:9 window.
+pub(crate) const SIZE: (u32, u32) = (3840, 2160);
+
+/// Frames rendered at the screenshot's size before the one that is saved:
+/// the renderer's histories (FSR's, the denoiser's, the clouds') start over
+/// at a new size and need this many to settle.
+pub(crate) const SETTLE_FRAMES: u32 = 32;
+
+/// The size to render a screenshot of a `window`-sized view at: as large as
+/// fits in [`SIZE`] with the window's shape, never smaller than the window.
+pub(crate) fn size_for(window: (u32, u32)) -> (u32, u32) {
+    let (width, height) = (window.0.max(1) as f32, window.1.max(1) as f32);
+    let scale = (SIZE.0 as f32 / width).min(SIZE.1 as f32 / height).max(1.0);
+    let even = |value: f32| (((value * 0.5).round() as u32) * 2).max(2);
+    (even(width * scale), even(height * scale))
 }
 
-impl Format {
-    /// Every format, in the order the panel lists them.
-    pub(crate) const ALL: [Self; 3] = [Self::Both, Self::Png, Self::Exr];
-
-    /// The `app.screenshot.format` value.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Exr => "exr",
-            Self::Both => "both",
-        }
-    }
-
-    /// How the panel lists it.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Png => "PNG (as shown)",
-            Self::Exr => "Raw HDR (EXR)",
-            Self::Both => "PNG and raw HDR",
-        }
-    }
-
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|format| format.name() == name)
-    }
-
-    pub(crate) fn png(self) -> bool {
-        self != Self::Exr
-    }
-
-    pub(crate) fn exr(self) -> bool {
-        self != Self::Png
-    }
-}
-
-/// A frame read back from the GPU, ready to be written.
+/// A frame read back from the GPU: 8-bit sRGB RGBA pixels.
 pub(crate) struct Captured {
-    /// 8-bit sRGB RGBA pixels.
-    pub(crate) png: Option<(u32, u32, Vec<u8>)>,
-    /// Half-float RGBA pixels and the scale that turns them into nits.
-    pub(crate) exr: Option<(u32, u32, Vec<u8>, f32)>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 /// Where screenshots go, and what became of the last ones.
@@ -100,7 +71,7 @@ impl Screenshots {
 
     /// Asks for a screenshot of the next frame, unless several are still
     /// being written (a held key or quick clicks would otherwise pile up
-    /// frames of a few hundred megabytes in memory).
+    /// 4K frames in memory).
     pub(crate) fn request(&mut self) {
         if self.writing < 2 {
             self.requested = true;
@@ -117,10 +88,6 @@ impl Screenshots {
     /// Writes `captured` on a thread of its own, named for the current
     /// local time.
     pub(crate) fn save(&mut self, captured: Captured) {
-        if captured.png.is_none() && captured.exr.is_none() {
-            self.status = Some("Nothing saved: this frame has no HDR image".to_owned());
-            return;
-        }
         let stem = match std::fs::create_dir_all(&self.folder) {
             Ok(()) => unused_stem(&self.folder, &timestamp()),
             Err(error) => {
@@ -182,31 +149,19 @@ impl Screenshots {
     }
 }
 
-/// Writes the images and returns the names of the files written.
+/// Writes the PNG and returns what to report.
 fn write(stem: &Path, captured: Captured) -> Result<String, Box<dyn Error>> {
-    let mut written = Vec::new();
-    if let Some((width, height, pixels)) = captured.png {
-        let path = stem.with_extension("png");
-        crate::save_png(&path, width, height, pixels)?;
-        written.push(path);
-    }
-    if let Some((width, height, pixels, to_nits)) = captured.exr {
-        let path = stem.with_extension("exr");
-        crate::save_exr(&path, width, height, &pixels, to_nits, true)?;
-        written.push(path);
-    }
-    let names: Vec<String> = written
-        .iter()
-        .filter_map(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
-    Ok(names.join(" and "))
+    let path = stem.with_extension("png");
+    let Captured { width, height, pixels } = captured;
+    crate::save_png(&path, width, height, pixels)?;
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(format!("{name} ({width} x {height})"))
 }
 
 /// `folder`/`name`, or `folder`/`name`-2 and so on if that is taken by any
 /// screenshot (two in the same second).
 fn unused_stem(folder: &Path, name: &str) -> PathBuf {
-    let taken = |stem: &Path| ["png", "exr"].iter().any(|ext| stem.with_extension(ext).exists());
+    let taken = |stem: &Path| stem.with_extension("png").exists();
     let mut stem = folder.join(name);
     let mut count = 2;
     while taken(&stem) {
@@ -257,14 +212,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_round_trip() {
-        for format in Format::ALL {
-            assert_eq!(Format::parse(format.name()), Some(format));
-        }
-        assert_eq!(Format::parse("tiff"), None);
-        assert!(Format::Both.png() && Format::Both.exr());
-        assert!(Format::Png.png() && !Format::Png.exr());
-        assert!(!Format::Exr.png() && Format::Exr.exr());
+    fn screenshots_are_4k_in_the_window_shape() {
+        assert_eq!(size_for((1600, 900)), (3840, 2160));
+        assert_eq!(size_for((1920, 1080)), (3840, 2160));
+        assert_eq!(size_for((2560, 1440)), (3840, 2160));
+        // Wider than 16:9 is limited by the width, taller by the height.
+        assert_eq!(size_for((3440, 1440)), (3840, 1608));
+        assert_eq!(size_for((1600, 1200)), (2880, 2160));
+        // Never smaller than the window.
+        assert_eq!(size_for((5120, 2880)), (5120, 2880));
     }
 
     #[test]
@@ -273,7 +229,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let first = unused_stem(&folder, "shot");
         assert_eq!(first, folder.join("shot"));
-        std::fs::write(first.with_extension("exr"), b"").unwrap();
+        std::fs::write(first.with_extension("png"), b"").unwrap();
         let second = unused_stem(&folder, "shot");
         assert_eq!(second, folder.join("shot-2"));
         std::fs::write(second.with_extension("png"), b"").unwrap();

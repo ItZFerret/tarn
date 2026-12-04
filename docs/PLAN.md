@@ -262,40 +262,43 @@ the mountains that hid it.
 ## Screenshots from the viewer (2026-12-04, evening)
 
 At the user's request: "Add a screenshot tool so I can capture raw images
-and save them to a folder in my pictures folder".
+and save them to a folder in my pictures folder", then "Make it so
+screenshots are upscaled to 4K instead so theyre nice and sharp. Drop the exr
+format".
 
-- **Built:** `F12`, or the panel's **Screenshot** button, saves the frame
-  without the panel into `Tarn` in the user's Pictures folder (found through
-  Windows, so a OneDrive-redirected one is used), named for the local date
-  and time (apps/viewer/src/screenshots.rs). It saves a PNG of the picture as
-  shown, a raw EXR, or both (`app.screenshot.format`, default both;
-  `app.screenshot.folder` overrides the folder). "Raw" is the frame the tone
-  mapper reads: upscaled, with motion blur and depth of field when they are
-  on, but before bloom and tone mapping; linear Rec. 709 in nits, 32-bit
-  float, with an opaque alpha. A held `F12` takes one; no more are taken
-  while two are still being written. The panel's **Screenshots** section picks the format, shows
-  the folder and the last result, and opens the folder. Files are written on
-  a thread of their own; closing the viewer waits for them.
+- **Built:** `F12`, or the panel's **Screenshot** button, saves a PNG into
+  `Tarn` in the user's Pictures folder (found through Windows, so a
+  OneDrive-redirected one is used), named for the local date and time
+  (apps/viewer/src/screenshots.rs; `app.screenshot.folder` overrides the
+  folder). The picture is rendered for the purpose at 4K (3840 x 2160 for a
+  16:9 window; the largest size of the window's shape within that otherwise;
+  never smaller than the window) into a texture of its own, so the panel is
+  never in it: the renderer is resized, renders 32 frames of the same view
+  (camera and time held) so that FSR, the denoiser and the clouds rebuild
+  their histories at that size, the last is read back, and the renderer is
+  resized back. With frame generation on, the frame on screen is saved
+  instead (rendering frames it does not see is untried). A held `F12` takes
+  one; none are taken while two are still being written. Files are written
+  on a thread of their own; closing the viewer waits for them. The first
+  version also saved a raw linear HDR EXR; dropped at the user's request
+  (`--screenshot name.exr` still saves one).
 - **Fixed on the way:** a debug build of the viewer panicked on the first
   frame with the panel on (egui asserts that texture changes are marked as
   handled before they are dropped; the viewer never did). Seen with this
   change in place; that it happened before it too is inferred from the code,
   not reproduced. Release builds compile that assertion out.
-- **Checked:** unit tests (format names, file names never reused, the
-  Pictures folder found); three short runs with a capture forced on a chosen
-  frame (a temporary line, removed): the PNG has no panel where the same
-  run's `--screenshot` of the last frame does; the EXR decodes with real HDR
-  values (sky some 3,500 to 5,000 nits, mountains about 800) and alpha 1;
-  `exr` alone writes only the EXR; a capture on the last frame is still
-  written and logged; the Pictures folder the code finds is the
-  OneDrive-redirected one on this machine.
-- **Not checked:** pressing `F12` itself (the key only sets the request the
-  runs forced), the panel's buttons by hand, a save into the real Pictures
-  folder (the runs saved to a scratch folder), HDR10 output (the PNG is
-  converted back to SDR as `--screenshot` does), and frame generation.
-- **Limits:** the EXR is uncompressed in effect (about 16 bytes a pixel, some
-  130 MB at 4K). The frame of a screenshot stalls for the read back from the
-  GPU.
+- **Checked:** unit tests (the 4K size for several window shapes, file
+  names never reused, the Pictures folder found: the OneDrive-redirected one
+  on this machine); a run of the guided flight in a 1600 x 900 window with a
+  capture forced at frame 20 (a temporary line, removed): a 3840 x 2160 PNG
+  with no panel, sharp at full size (tree silhouettes clean, no ghosting or
+  stipple), in 0.9 s with a debug build; the renderer went back to
+  1067 x 600 upscaled to 1600 x 900 and the run finished without fault.
+- **Not checked:** pressing `F12` itself and the panel's buttons by hand; a
+  save into the real Pictures folder (the runs used a scratch folder); HDR10
+  output on screen (the 4K target is 8-bit, so the tone mapper takes its SDR
+  path); frame generation; the reference path tracer, which would get only
+  32 samples at 4K; whether fewer than 32 frames would do.
 
 Each milestone below has a **Result** paragraph saying what was built and
 where it departs from the plan. [11 As built](design/11-as-built.md) describes
