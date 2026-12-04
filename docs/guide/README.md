@@ -14,14 +14,12 @@ For *why* things are built the way they are, read the
 | --- | --- |
 | [Getting started](00-getting-started.md) | Written (M0) |
 | [Console variables and logging](01-cvars-and-logging.md) | Written (M0) |
-| Rendering your first scene | Arrives with M2 |
-| Upscaling and display settings | Arrives with M3 |
-| Lighting modes: hybrid, path traced, reference | Arrives with M4–M5, M9 |
-| Sky, weather and clouds | Arrives with M6 |
-| Generating terrain | Arrives with M7 |
-| Ocean, rivers and lakes | Arrives with M8 |
-| Frame generation | Arrives with M10 |
-| Performance tuning and troubleshooting | Arrives with M11 |
+| [The demo](02-the-demo.md): the guided flight, lighting modes, upscaling, frame generation, weather | Written |
+| [Using Tarn in your own program](03-using-the-library.md): scenes, models, landscapes, settings | Written |
+| [Performance and troubleshooting](04-performance-and-troubleshooting.md) | Written |
+
+What the renderer does and does not do yet is in the
+[plan](../PLAN.md) and in [As built](../design/11-as-built.md).
 
 ## Conventions used in this guide
 

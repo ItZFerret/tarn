@@ -58,11 +58,7 @@ pub fn init(default_level: Level) -> bool {
     let filter = EnvFilter::try_from_env("TARN_LOG")
         .unwrap_or_else(|_| EnvFilter::new(default_level.as_filter()));
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .try_init()
-        .is_ok()
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(true).try_init().is_ok()
 }
 
 #[cfg(test)]
@@ -72,9 +68,6 @@ mod tests {
     #[test]
     fn second_init_is_harmless() {
         let _ = init(Level::Warn);
-        assert!(
-            !init(Level::Trace),
-            "a second call must not replace the first logger"
-        );
+        assert!(!init(Level::Trace), "a second call must not replace the first logger");
     }
 }

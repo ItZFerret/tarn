@@ -29,19 +29,12 @@ const AGILITY_SHA256: &str = "560fb6b1904812529fb505a71840674ec1f34bbe48fba47729
 
 /// Where the Agility SDK package is unpacked.
 pub(crate) fn agility_dir() -> PathBuf {
-    util::root()
-        .join("third_party")
-        .join("agility-sdk")
-        .join(AGILITY_VERSION)
+    util::root().join("third_party").join("agility-sdk").join(AGILITY_VERSION)
 }
 
 /// The folder inside the unpacked package that holds the x64 runtime DLLs.
 pub(crate) fn agility_bin_dir() -> PathBuf {
-    agility_dir()
-        .join("build")
-        .join("native")
-        .join("bin")
-        .join("x64")
+    agility_dir().join("build").join("native").join("bin").join("x64")
 }
 
 /// Downloads and unpacks everything that is missing. Does nothing if it is all
@@ -62,13 +55,7 @@ pub(crate) fn fetch() -> Result<()> {
     println!("xtask: downloading Agility SDK {AGILITY_VERSION} from nuget.org");
     util::run(
         Command::new("curl.exe")
-            .args([
-                "--location",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--output",
-            ])
+            .args(["--location", "--fail", "--silent", "--show-error", "--output"])
             .arg(&package)
             .arg(&url),
         "curl",
@@ -91,14 +78,7 @@ pub(crate) fn fetch() -> Result<()> {
         fs::remove_dir_all(&destination)?;
     }
     fs::create_dir_all(&destination)?;
-    util::run(
-        Command::new("tar.exe")
-            .arg("-xf")
-            .arg(&package)
-            .arg("-C")
-            .arg(&destination),
-        "tar",
-    )?;
+    util::run(Command::new("tar.exe").arg("-xf").arg(&package).arg("-C").arg(&destination), "tar")?;
 
     if !marker.exists() {
         return Err(format!("unpacked package does not contain {}", marker.display()).into());

@@ -1,5 +1,8 @@
 # 09 — Water: ocean, rivers and lakes
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 Water has three jobs: **move** convincingly (simulation), **look** right
 (optics), and **belong** to the landscape (it meets the shore, follows the river
 bed, wets the bank). All three bodies of water share one surface shader and one

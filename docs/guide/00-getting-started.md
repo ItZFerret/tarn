@@ -26,14 +26,28 @@
    This downloads the DirectX 12 Agility SDK from nuget.org into `third_party/`
    and verifies its hash. It only needs to run once.
 
-3. **Run the viewer.**
+3. **Download the demo's models and textures.**
 
    ```powershell
-   cargo xtask run
+   cargo xtask assets
    ```
 
-   This copies the runtime DLLs next to the executable and starts the viewer.
-   Press `Esc` to quit.
+   This downloads about 450 MB of CC0 scans from Poly Haven into
+   `assets/polyhaven/`, checks each file against the checksums in
+   `assets/manifest.txt`, and writes `assets/CREDITS.md`. It can be re-run;
+   files that are already present and intact are skipped.
+
+4. **Run the viewer.**
+
+   ```powershell
+   cargo xtask run --release
+   ```
+
+   This copies the runtime DLLs next to the executable and starts the viewer
+   on the demo landscape. The very first start generates the terrain (about
+   ten seconds) and compiles the shaders; both are cached. Press `Esc` to
+   quit. [The demo](02-the-demo.md) explains what you are looking at and
+   what the keys do.
 
 ## Everyday commands
 
@@ -43,6 +57,9 @@
 | `cargo xtask run --release` | You want to measure performance |
 | `cargo xtask run -- <options>` | You want to pass options to the viewer (see below) |
 | `cargo xtask check` | Before committing: formatting, lints, tests, doc build |
+| `cargo xtask fmt` | You want the code formatted |
+| `cargo xtask assets` | The demo's assets are missing or damaged |
+| `cargo xtask image ...` | You want to crop, compare or measure screenshots |
 | `cargo xtask doc --open` | You want to read the API documentation |
 | `cargo xtask stage` | You only want the DLLs copied (for example before debugging in an IDE) |
 
@@ -53,7 +70,11 @@
 | `--set <name>=<value>` | Set a console variable. Repeatable |
 | `--list-cvars` | Print every console variable with its value and description, then exit |
 | `--exit-after <seconds>` | Close automatically; used by automated tests |
-| `--help` | Show the options |
+| `--frames <count>` | Close after rendering this many frames |
+| `--screenshot <file.png>` | Save the last frame before closing (with `--frames` or `--exit-after`) |
+| `--camera <x,y,z,tx,ty,tz>` | Start at `x,y,z` looking at `tx,ty,tz` instead of on the guided flight |
+| `--debug-layer`, `--no-debug-layer` | Turn Direct3D validation on or off (see [troubleshooting](04-performance-and-troubleshooting.md)) |
+| `--help` | Show the options and keys |
 
 Example:
 
@@ -86,6 +107,11 @@ problem by running the tools that sit next to the active `cargo`. To use
 (`rustup component add rustfmt clippy`) or call `cargo xtask check`.
 
 **`the Agility SDK has not been downloaded`.** Run `cargo xtask fetch`.
+
+**The viewer exits saying a texture or model file was not found.** Run
+`cargo xtask assets`.
+
+More in [Performance and troubleshooting](04-performance-and-troubleshooting.md).
 
 **`no Windows SDK found`.** Install the Windows SDK through the Visual Studio
 Installer, or set `DXC_DIR` in `local.env` to a folder containing

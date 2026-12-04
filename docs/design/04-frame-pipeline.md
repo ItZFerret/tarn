@@ -1,5 +1,8 @@
 # 04 — Frame pipeline
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 ## GPU scene
 
 `tarn_scene` mirrors the `World` into a handful of GPU buffers that every pass

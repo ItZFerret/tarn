@@ -95,11 +95,7 @@ pub struct Pool<T> {
 
 impl<T> Default for Pool<T> {
     fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            free: Vec::new(),
-            len: 0,
-        }
+        Self { slots: Vec::new(), free: Vec::new(), len: 0 }
     }
 }
 
@@ -115,22 +111,11 @@ impl<T> Pool<T> {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.value = Some(value);
-            Handle {
-                index,
-                generation: slot.generation,
-                marker: PhantomData,
-            }
+            Handle { index, generation: slot.generation, marker: PhantomData }
         } else {
             let index = u32::try_from(self.slots.len()).expect("pool exceeded u32::MAX slots");
-            self.slots.push(Slot {
-                generation: 0,
-                value: Some(value),
-            });
-            Handle {
-                index,
-                generation: 0,
-                marker: PhantomData,
-            }
+            self.slots.push(Slot { generation: 0, value: Some(value) });
+            Handle { index, generation: 0, marker: PhantomData }
         }
     }
 
@@ -183,11 +168,8 @@ impl<T> Pool<T> {
     pub fn iter(&self) -> impl Iterator<Item = (Handle<T>, &T)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
             let value = slot.value.as_ref()?;
-            let handle = Handle {
-                index: index as u32,
-                generation: slot.generation,
-                marker: PhantomData,
-            };
+            let handle =
+                Handle { index: index as u32, generation: slot.generation, marker: PhantomData };
             Some((handle, value))
         })
     }
@@ -195,10 +177,7 @@ impl<T> Pool<T> {
 
 impl<T> fmt::Debug for Pool<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pool")
-            .field("len", &self.len)
-            .field("slots", &self.slots.len())
-            .finish()
+        f.debug_struct("Pool").field("len", &self.len).field("slots", &self.slots.len()).finish()
     }
 }
 

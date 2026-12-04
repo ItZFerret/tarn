@@ -1,5 +1,8 @@
 # 08 — Terrain
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 Two halves: **generation** (`tarn_terrain`), which produces a believable
 landscape from a seed, and **rendering** (in `tarn_render`), which draws and
 ray-traces it efficiently at any distance.

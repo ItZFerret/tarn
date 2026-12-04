@@ -1,5 +1,8 @@
 # 10 — Post-processing and display
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 Everything here runs at display resolution, after FSR Upscaling, which is where
 the FSR documentation places these effects.
 

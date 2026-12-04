@@ -1,5 +1,8 @@
 # 02 — RHI (Direct3D 12 hardware layer)
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 `tarn_rhi` is a thin, opinionated wrapper. It does not try to be a general
 graphics abstraction; it exposes exactly what the renderer needs, in safe Rust,
 and hides COM, descriptor bookkeeping and lifetime rules.

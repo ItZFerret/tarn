@@ -1,5 +1,8 @@
 # 05 — Ray tracing and path tracing
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 ## Acceleration structures
 
 | Structure | Policy |

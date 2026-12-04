@@ -40,25 +40,15 @@ pub(crate) fn cargo_tool(subcommand: &str) -> Command {
     let cargo = PathBuf::from(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     let sibling = cargo.with_file_name(format!("cargo-{subcommand}{}", env::consts::EXE_SUFFIX));
 
-    let mut command = if sibling.is_file() {
-        Command::new(sibling)
-    } else {
-        Command::new(&cargo)
-    };
+    let mut command = if sibling.is_file() { Command::new(sibling) } else { Command::new(&cargo) };
     command.arg(subcommand).current_dir(root());
     command
 }
 
 /// Runs a command to completion and fails if it does not exit successfully.
 pub(crate) fn run(command: &mut Command, what: &str) -> Result<()> {
-    let status = command
-        .status()
-        .map_err(|error| format!("could not start {what}: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{what} failed ({status})").into())
-    }
+    let status = command.status().map_err(|error| format!("could not start {what}: {error}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{what} failed ({status})").into()) }
 }
 
 /// Reads a machine-specific setting.
@@ -111,11 +101,7 @@ pub(crate) fn copy_if_changed(source: &Path, destination: &Path) -> Result<bool>
         fs::create_dir_all(parent)?;
     }
     fs::copy(source, destination).map_err(|error| {
-        format!(
-            "cannot copy {} to {}: {error}",
-            source.display(),
-            destination.display()
-        )
+        format!("cannot copy {} to {}: {error}", source.display(), destination.display())
     })?;
     Ok(true)
 }
@@ -127,16 +113,9 @@ mod tests {
     #[test]
     fn env_file_parsing() {
         let text = "# comment\nFSR_SDK_DIR = C:\\sdk\\fsr \n\nEMPTY=\n#DXC_DIR=C:\\no\nA=1=2\n";
-        assert_eq!(
-            parse_env_file(text, "FSR_SDK_DIR").as_deref(),
-            Some("C:\\sdk\\fsr")
-        );
+        assert_eq!(parse_env_file(text, "FSR_SDK_DIR").as_deref(), Some("C:\\sdk\\fsr"));
         assert_eq!(parse_env_file(text, "EMPTY"), None);
-        assert_eq!(
-            parse_env_file(text, "DXC_DIR"),
-            None,
-            "commented-out lines are ignored"
-        );
+        assert_eq!(parse_env_file(text, "DXC_DIR"), None, "commented-out lines are ignored");
         assert_eq!(parse_env_file(text, "A").as_deref(), Some("1=2"));
         assert_eq!(parse_env_file(text, "MISSING"), None);
     }
@@ -150,20 +129,11 @@ mod tests {
         let destination = dir.join("nested").join("destination.bin");
 
         fs::write(&source, b"one").unwrap();
-        assert!(
-            copy_if_changed(&source, &destination).unwrap(),
-            "first copy happens"
-        );
-        assert!(
-            !copy_if_changed(&source, &destination).unwrap(),
-            "second copy is skipped"
-        );
+        assert!(copy_if_changed(&source, &destination).unwrap(), "first copy happens");
+        assert!(!copy_if_changed(&source, &destination).unwrap(), "second copy is skipped");
 
         fs::write(&source, b"longer contents").unwrap();
-        assert!(
-            copy_if_changed(&source, &destination).unwrap(),
-            "changed size triggers a copy"
-        );
+        assert!(copy_if_changed(&source, &destination).unwrap(), "changed size triggers a copy");
         assert_eq!(fs::read(&destination).unwrap(), b"longer contents");
 
         assert!(copy_if_changed(&dir.join("missing.bin"), &destination).is_err());

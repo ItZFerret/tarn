@@ -1,0 +1,182 @@
+# 11 — As built
+
+Pages 00 to 10 are the *design*: what Tarn is meant to become and why. This
+page is the *implementation*: what exists after the first pass through every
+milestone, and where it is simpler than, or different from, the design. When
+the two disagree, this page describes the code.
+
+The short version: the design describes a GPU-driven engine with a render
+graph. What was built is a smaller, fixed-pipeline renderer that produces the
+same kind of image for one landscape. The simplifications were chosen to get
+every feature on screen end to end; the open items are listed in the
+[plan](../PLAN.md#what-is-left).
+
+## The frame, as it runs
+
+Every frame is this fixed sequence, written out in
+`crates/tarn_render/src/frame.rs`. Names in **bold** are the GPU timer labels
+shown in the viewer's title bar.
+
+| # | Pass | Resolution | What it does |
+| --- | --- | --- | --- |
+| 1 | **Sky** | small tables | Atmosphere lookup tables for the current sun |
+| 2 | **Cloud maps** | small tables | Cloud shadow map and the sky panorama rays see |
+| 3 | **Ocean waves** | 3 x 512² tiles | Spectrum, inverse FFT, displacement, slopes, foam |
+| 4 | **G-buffer** | render | Rasterizes visible instances; writes albedo, normal, roughness and metalness, emission, motion, depth |
+| 5 | **Clouds** | half render | Ray-marched clouds, reconstructed over time |
+| 6 | **Trace** | render | One sun shadow ray, one diffuse and one specular ray per pixel (or whole paths in path-traced mode) |
+| 7 | **Denoise** | render | Temporal accumulation, then an edge-stopping blur, per signal |
+| 8 | **Composite** | render | Sun lighting x shadow + indirect x albedo + emission; sky and clouds behind |
+| 9 | **Water surfaces** | render | Ocean, rivers and lakes drawn over the lit image with traced reflections |
+| 10 | **FSR upscale** | render → display | Temporal upscaling and anti-aliasing |
+| 11 | **Bloom** | display | Blurred highlights |
+| 12 | **Tonemap** | display | Exposure, AgX tone curve, output encoding |
+
+In reference mode, passes 6 to 9 are replaced by one progressive path-tracing
+pass that accumulates a sample per pixel per frame at display resolution.
+
+After the frame, if frame generation is on, FSR is handed depth and motion
+vectors and synthesizes one in-between frame inside its own swapchain.
+
+## Page by page
+
+### 01 Architecture
+
+- The crate layering is as designed, with two exceptions: `tarn_asset` depends
+  on `tarn_rhi` (for texture formats), and landscape description types live in
+  `tarn_scene` while the facade crate `tarn` wires the terrain generator to
+  the renderer (`tarn::world`, `tarn::props`).
+- `tarn_graph` is an empty skeleton.
+- There are no examples beyond the viewer and `tarn_asset`'s `inspect`.
+- Rendering is single-threaded. Loading uses `rayon` (image decoding, terrain
+  generation, imposter baking).
+
+### 02 RHI
+
+- Immediate mode: one command list per frame, recorded in order and submitted
+  once. No parallel recording.
+- Committed resources only; no memory allocator.
+- Resource states are tracked per texture and buffer and transitioned
+  automatically when a pass declares how it uses them.
+- One root signature, one bindless descriptor heap (`ResourceDescriptorHeap`),
+  four root constants per draw or dispatch.
+- No mesh-shader pipelines.
+- The debug layer has not been exercised on this machine (it needs the
+  optional Windows "Graphics Tools" feature). Treat D3D12 validation
+  cleanliness as unknown.
+- The swapchain can be created by a caller-supplied function, which is how the
+  FSR frame-generation swapchain is slotted in.
+
+### 03 Render graph and shaders
+
+- No render graph. Transient targets are created once per resolution in
+  `tarn_render::targets` and reused.
+- The shader toolchain is as designed: HLSL 2021, DXC, Shader Model 6.6, a
+  disk cache keyed by a hash of sources and options, and hot reload by watching
+  every included file. Edit a file under `shaders/` while the viewer runs and
+  the change appears.
+- Shared structs are written twice, in Rust and in HLSL, by hand.
+
+### 04 Frame pipeline
+
+- No visibility buffer, meshlets or two-pass GPU culling. Instances are sorted
+  into 96 m cells on the CPU; each frame the cells are tested against the view
+  frustum and every surviving (mesh, level of detail) group becomes one
+  instanced draw. The vertex shader pulls vertices from bindless buffers.
+- Levels of detail are whole meshes chosen by projected size. A level can
+  carry its own material, which is how a tree turns into an imposter card.
+- The G-buffer layout and motion-vector convention match what FSR expects, as
+  designed.
+- Textures are uncompressed RGBA8 with full mip chains. All of them are
+  resident; there is no streaming.
+- Positions are world-space `f32`. The 8 km landscape is centered on the
+  origin, which keeps precision adequate; there is no camera-relative
+  rendering.
+
+### 05 Ray tracing and path tracing
+
+- One bottom-level structure per mesh, built once. The top level is rebuilt
+  from scratch every frame. Instances are tagged *land* or *props* so a ray can
+  choose to see only the terrain.
+- Rays see a simplified level of each tree and rock, not the drawn one.
+- Hybrid mode: one bounce. The light at the far end of an indirect ray is the
+  sun (traced shadow), the sky, and the previous frame's lit image where the
+  hit point was on screen.
+- Path-traced mode: the same pass with `bounces` raised; no radiance cache, no
+  reservoir resampling, no local lights.
+- Denoiser: Tarn's own temporal + a-trous filter. FSR Ray Regeneration is not
+  wired up.
+- Reference mode: progressive, unbiased, sun and sky only. It composites the
+  real-time clouds and does not render water.
+
+### 06 FSR integration
+
+| Feature | State |
+| --- | --- |
+| Loader, raw bindings, header layout test | Done, whole SDK surface |
+| Upscaling (FSR 4.1.2 on this machine) | Done: all quality modes, sharpening, reset, mip bias |
+| Frame generation | Works; counters verified, image quality not inspected. No Anti-Lag 2, HDR or UI composition |
+| Ray Regeneration | Bound only |
+| Radiance Caching | Bound only |
+
+Without the SDK's DLLs the renderer falls back to rendering at display
+resolution with no temporal anti-aliasing.
+
+### 07 Sky and clouds
+
+- Atmosphere and clouds are as designed in outline (Hillaire's tables; a
+  Nubis-style density model, half-resolution march, temporal reconstruction,
+  cloud shadow map).
+- Not built: night sky, a separate volumetric fog with traced light shafts,
+  path-traced clouds for the reference, a sky importance map (the sky is
+  sampled uniformly by the BSDF, the sun explicitly).
+
+### 08 Terrain
+
+- Generation runs on the CPU, at one resolution (2048² over 8192 m), and is
+  cached as a single file under `assets/cache/`. No tiled generation.
+- Rendering uses full-resolution mesh tiles with one acceleration structure
+  each. No quadtree or morphing.
+- The material is evaluated per pixel and per ray hit by the same function,
+  so rasterized and traced ground agree.
+- Scatter is done at load time on the CPU. Trees have four levels: full model,
+  a thinned version, a baked imposter (three upright cards and one flat one,
+  with a normal map of the real model), and a coarse proxy for rays. Beyond
+  about a kilometer trees are not drawn; the ground takes on the forest
+  canopy's colour instead.
+
+### 09 Water
+
+- Ocean simulation as designed (three FFT cascades with foam).
+- Ocean geometry is a camera-centered grid that coarsens with distance;
+  rivers and lakes are meshes from the hydrology data.
+- Water is shaded in a forward pass after lighting and before upscaling. It
+  is not part of the G-buffer or the acceleration structure.
+- Reflections are traced: all geometry for the first 140 m of the ray, terrain
+  only beyond. Refraction bends and tints the image already rendered behind
+  the surface.
+- Not built: caustics, underwater, waterfalls and white water, interactive
+  ripples, path-traced water.
+
+### 10 Post and display
+
+- Built: automatic exposure, bloom, the AgX tone curve, contrast and
+  saturation, SDR output.
+- Not built: HDR output, depth of field, motion blur, a colour-grading
+  pipeline.
+
+## Things that surprised us
+
+- **Frame generation needs its swapchain from the first frame.** FSR replaces
+  the window's swapchain rather than wrapping it, so the choice is made at
+  startup (`r.frame_generation`); the G key only pauses and resumes it.
+- **Trees dominate everything.** A quarter of a million trees are affordable
+  only because the far ones are four quads each, and reflections of them in
+  water were noise until rays past 140 m were restricted to terrain coloured
+  like canopy.
+- **Outdoors, one bounce is nearly enough.** With a single sun and a bright
+  sky, the path-traced mode's extra bounces change the image very little. It
+  will matter for interiors and local lights, neither of which exist yet.
+- **CPU culling was sufficient.** Grouping instances into cells keeps the
+  per-frame CPU work to a few thousand box tests, which is why the GPU-driven
+  path was never needed for this scene.

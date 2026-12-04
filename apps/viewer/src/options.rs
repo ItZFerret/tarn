@@ -14,9 +14,28 @@ Options:
   --set <name>=<value>     Set a console variable (repeatable)
   --list-cvars             Print all console variables and exit
   --exit-after <seconds>   Close automatically after this long (for automated tests)
+  --frames <count>         Close automatically after rendering this many frames
+  --screenshot <file.png>  Save the last frame before closing (use with --frames
+                           or --exit-after)
+  --camera <x,y,z,tx,ty,tz>
+                           Start with the camera at x,y,z looking at tx,ty,tz
+  --debug-layer            Enable the Direct3D debug layer (default in debug builds)
+  --no-debug-layer         Disable the Direct3D debug layer
   --help                   Show this message
 
 Keys:
+  T                        Take over the camera / hand it back to the guided flight
+  W A S D, Q E             Move, down / up
+  Right mouse + drag       Look around
+  Shift / Ctrl             Move faster / slower
+  F1 .. F6                 Final image, albedo, normals, roughness, depth, motion
+  F7 F8 F9                 Sun shadow, indirect diffuse, indirect specular
+  P                        Lighting: hybrid, path traced, reference
+  G                        Pause / resume FSR frame generation (start with
+                           --set r.frame_generation=true)
+  N                        Toggle the denoiser
+  [ ]                      Darker / brighter
+  X                        Toggle automatic exposure
   Esc                      Quit
 ";
 
@@ -29,6 +48,14 @@ pub(crate) struct Options {
     pub(crate) list_cvars: bool,
     /// `--exit-after`: close the viewer automatically after this long.
     pub(crate) exit_after: Option<Duration>,
+    /// `--frames`: close the viewer after this many frames.
+    pub(crate) frames: Option<u64>,
+    /// `--screenshot`: where to save the last frame.
+    pub(crate) screenshot: Option<std::path::PathBuf>,
+    /// `--camera`: starting position and look-at target.
+    pub(crate) camera: Option<[f32; 6]>,
+    /// `--debug-layer` / `--no-debug-layer`, if either was given.
+    pub(crate) debug_layer: Option<bool>,
     /// `--set name=value` pairs, in the order given.
     pub(crate) cvar_overrides: Vec<(String, String)>,
 }
@@ -41,8 +68,7 @@ impl Options {
 
         while let Some(arg) = args.next() {
             let mut value = |what: &str| {
-                args.next()
-                    .ok_or_else(|| Error::Config(format!("`{arg}` needs {what}")))
+                args.next().ok_or_else(|| Error::Config(format!("`{arg}` needs {what}")))
             };
             match arg.as_str() {
                 "--help" | "-h" => options.help = true,
@@ -58,19 +84,32 @@ impl Options {
                         })?;
                     options.exit_after = Some(Duration::from_secs_f64(seconds));
                 }
+                "--frames" => {
+                    let text = value("a frame count")?;
+                    options.frames = Some(text.parse::<u64>().map_err(|_| {
+                        Error::Config(format!("`--frames {text}`: not a frame count"))
+                    })?);
+                }
+                "--screenshot" => options.screenshot = Some(value("a file name")?.into()),
+                "--camera" => {
+                    let text = value("`x,y,z,tx,ty,tz`")?;
+                    let numbers: Vec<f32> =
+                        text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+                    options.camera = Some(numbers.try_into().map_err(|_| {
+                        Error::Config(format!("`--camera {text}`: expected six numbers"))
+                    })?);
+                }
+                "--debug-layer" => options.debug_layer = Some(true),
+                "--no-debug-layer" => options.debug_layer = Some(false),
                 "--set" => {
                     let text = value("`name=value`")?;
                     let (name, value) = text.split_once('=').ok_or_else(|| {
                         Error::Config(format!("`--set {text}`: expected `name=value`"))
                     })?;
-                    options
-                        .cvar_overrides
-                        .push((name.trim().to_owned(), value.trim().to_owned()));
+                    options.cvar_overrides.push((name.trim().to_owned(), value.trim().to_owned()));
                 }
                 other => {
-                    return Err(Error::Config(format!(
-                        "unknown option `{other}`; try `--help`"
-                    )));
+                    return Err(Error::Config(format!("unknown option `{other}`; try `--help`")));
                 }
             }
         }
@@ -113,6 +152,8 @@ mod tests {
                 ("app.window.title".to_owned(), "Hello".to_owned()),
             ]
         );
+        let options = parse(&["--camera", "1, 2, 3, 4.5, -5, 6"]).unwrap();
+        assert_eq!(options.camera, Some([1.0, 2.0, 3.0, 4.5, -5.0, 6.0]));
     }
 
     #[test]
@@ -124,6 +165,8 @@ mod tests {
             &["--exit-after"],
             &["--exit-after", "soon"],
             &["--exit-after", "-1"],
+            &["--camera", "1,2,3"],
+            &["--camera", "1,2,3,a,b,c"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be rejected");
         }

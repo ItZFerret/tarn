@@ -1,5 +1,8 @@
 # 07 — Sky, atmosphere, clouds and fog
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 The sky is the main light source of a landscape. It is simulated, not painted:
 one physical model drives the sky color, the sun's color at the horizon, the
 ambient light on the terrain, the haze over distant mountains, and the light

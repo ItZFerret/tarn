@@ -1,12 +1,27 @@
 # Implementation plan
 
-Status: **approved 2026-12-03. M0 is complete; M1 is next.**
+Status: **approved 2026-12-03. First pass through every milestone finished
+2026-12-04.** The demo landscape runs end to end; several milestones are
+*partial*: they deliver what the demo needs and leave named items open.
 
-| Milestone | State |
-| --- | --- |
-| M0 Foundations | Done |
-| M1 RHI core | Next |
-| M2 – M11 | Not started |
+| Milestone | State | Open items |
+| --- | --- | --- |
+| M0 Foundations | Done | — |
+| M1 RHI core | Done, simplified | Debug layer not exercised, no overlay UI, no memory allocator |
+| M2 Render graph and geometry | Partial | No render graph, no visibility buffer or meshlets, no texture compression |
+| M3 FSR upscaling and display | Done except HDR | HDR output |
+| M4 Ray tracing and reference | Done except Ray Regeneration | FSR Ray Regeneration, EXR output, split-screen compare |
+| M5 Hybrid global illumination | Partial | Local lights, world-space radiance cache, checkerboard tracing |
+| M6 Sky, clouds and fog | Mostly done | Night sky, volumetric fog with light shafts, path-traced clouds |
+| M7 Terrain | Mostly done | Geometric terrain LOD, 16 km regions, GPU generation |
+| M8 Water | Partial | Caustics, underwater, waterfalls, interactive ripples, water in the reference |
+| M9 Real-time path tracing | Partial | Radiance cache backends, reservoir resampling |
+| M10 Frame generation | Partial | Anti-Lag 2, UI composition, HDR, pacing validation |
+| M11 Polish and documentation | Partial | Depth of field, motion blur, grass, texture streaming, presets |
+
+Each milestone below has a **Result** paragraph saying what was built and
+where it departs from the plan. [11 As built](design/11-as-built.md) describes
+the renderer as it actually is, page by page against the design.
 
 The plan is ordered so that every milestone ends with something visible on
 screen, and so that the things everything else depends on (correct motion
@@ -87,6 +102,25 @@ the viewer opens a window.
 shader updates the image live; the overlay shows GPU timings; the debug layer is
 silent.
 
+**Result:** done, in a deliberately simpler shape than planned.
+
+- `tarn_rhi` is an immediate-mode layer: one command list per frame, handles
+  into pools, automatic resource-state tracking, deferred destruction, a
+  bindless descriptor heap behind a single root signature, GPU timers.
+- Resources are *committed* (one allocation each). No sub-allocator was needed
+  at this scale, so the `gpu-allocator` risk never came up.
+- Shaders compile through DXC with a disk cache and hot reload (`tarn_shader`).
+- Graphics and compute pipelines exist; mesh-shader pipelines do not, because
+  M2 ended up not needing them.
+- **No overlay.** The window title shows the frame rate and per-pass GPU
+  timings, and the timings are logged when the viewer closes. `egui` was not
+  integrated.
+- **The debug layer has not been run.** Windows' optional "Graphics Tools"
+  feature is not installed on this machine and installing it needs
+  administrator rights. The code path exists (`--debug-layer`); the "debug
+  layer is silent" criterion is therefore **unverified**. See the guide's
+  troubleshooting chapter for the one-line install.
+
 ### M2 — Render graph and geometry (L)
 
 - Render graph: declaration, culling, transient pool, transitions, histories,
@@ -102,6 +136,30 @@ silent.
 correct materials, every G-buffer target is viewable, and motion vectors are
 verified by a reprojection-error debug view.
 
+**Result:** partial. The image-producing parts are done; the planned
+GPU-driven architecture was replaced by a simpler one.
+
+- **No render graph.** `tarn_graph` is still a skeleton. The frame is a fixed
+  sequence of passes written out in `tarn_render::frame`, with resource states
+  tracked by the RHI. This was enough for one fixed pipeline and is the largest
+  structural gap against the design.
+- **No visibility buffer, meshlets or GPU culling.** Geometry is rasterized
+  straight into the G-buffer by an ordinary vertex shader that pulls vertices
+  from bindless buffers. Instances are grouped into 96 m cells and culled
+  against the view frustum on the CPU; each surviving group is one instanced
+  draw at the level of detail its distance calls for.
+- GPU scene tables (instances, meshes, materials) are bindless and shared by
+  rasterization and ray tracing, as planned. The structs are mirrored by hand
+  in Rust and HLSL; there is no generator.
+- glTF import is in `tarn_asset` (own accessor reading on top of the `gltf`
+  crate's JSON parsing, parallel image decoding). Textures are uploaded as
+  uncompressed RGBA8 with mip chains; there is no BC7 compression or texture
+  cache.
+- The G-buffer is in its final layout with motion vectors, and every target
+  has a debug view (F2–F9). There is no reprojection-error view; motion
+  vectors were verified through FSR and the denoiser instead.
+- The test content is CC0 scans from Poly Haven rather than Sponza.
+
 ### M3 — FSR Upscaling and the display pipeline (M)
 
 - `tarn_fsr`: loader, `sys` bindings, layout-probe test, capability report,
@@ -113,6 +171,19 @@ verified by a reprojection-error debug view.
 **Done when:** FSR 4.1 runs in every quality mode with stable, sharp output on a
 moving camera; switching to 3.1 works; the SDK's debug checker reports no
 warnings; HDR output works on an HDR display.
+
+**Result:** done except HDR.
+
+- `tarn_fsr` loads the SDK's signed DLLs at run time, binds the whole API by
+  hand (`sys`), and checks every struct's size and field offsets against the
+  real headers with a compiled C++ probe (`tests/layout.rs`).
+- `Upscaler` wraps FSR upscaling: jitter sequence, native / quality / balanced /
+  performance / ultra-performance modes, sharpening, history reset, texture mip
+  bias. On this machine the SDK selects **FSR 4.1.2**.
+- Automatic exposure (a center-weighted log-average meter), bloom and the AgX
+  tone curve are in.
+- **SDR only.** HDR10 / scRGB output was not built.
+- Dynamic resolution and choosing an older FSR version by hand are not exposed.
 
 ### M4 — Ray tracing core and the reference path tracer (L)
 
@@ -128,6 +199,21 @@ warnings; HDR output works on an HDR display.
 scene; real-time traced sun shadows denoised by Ray Regeneration match it in
 penumbra shape and contact.
 
+**Result:** done except Ray Regeneration.
+
+- One acceleration structure per mesh, built once; the top level is rebuilt
+  every frame from the instance list. No compaction, refit or build budgeting
+  (nothing in the demo deforms).
+- Inline ray queries everywhere; a ray hit and a rasterized pixel evaluate the
+  same material code.
+- The reference integrator is a progressive path tracer (`r.lighting=reference`,
+  or P twice in the viewer). It writes PNG screenshots, not EXR, and there is no
+  split-screen compare view; comparisons are made with
+  `cargo xtask image compare`.
+- Real-time sun shadows are traced and denoised by Tarn's **own** denoiser.
+  **FSR Ray Regeneration is bound but not integrated**: the wrapper was not
+  written.
+
 ### M5 — Hybrid global illumination (L)
 
 - Indirect diffuse and specular rays, local light sampling.
@@ -138,6 +224,18 @@ penumbra shape and contact.
 
 **Done when:** an interior and an exterior test scene are within an agreed error
 of the reference at 60 fps; disabling Ray Regeneration falls back cleanly.
+
+**Result:** partial.
+
+- One diffuse and one specular indirect ray per pixel, demodulated, denoised
+  (temporal accumulation, then an edge-stopping a-trous filter) and composited.
+- Light arriving at the end of a ray comes from the sun, the sky, and last
+  frame's lit image where the hit point is on screen; a sky-based ambient
+  estimate otherwise. This stands in for the planned world-space radiance cache.
+- **No local lights**: the sun and sky are the only light sources.
+- No checkerboard tracing; no numeric error metric was agreed or measured. The
+  hybrid image was compared by eye against the reference in the outdoor test
+  scene and the landscape. No interior scene was built.
 
 ### M6 — Sky, clouds and fog (L)
 
@@ -152,6 +250,21 @@ of the reference at 60 fps; disabling Ray Regeneration falls back cleanly.
 shadows move across the scene consistently in raster and traced lighting, and
 the real-time clouds are compared against the path-traced ones.
 
+**Result:** mostly done.
+
+- Physically based atmosphere after Hillaire (transmittance, multiple
+  scattering, sky-view and aerial-perspective tables), sun elevation and
+  azimuth, haze. The sky lights every integrator.
+- Volumetric clouds after Nubis / Frostbite: generated Perlin-Worley noise,
+  weather coverage, half-resolution ray march with temporal reconstruction,
+  and a cloud shadow map that rasterized and traced lighting both read.
+- Aerial perspective gives distance haze. **There is no separate volumetric
+  fog and no traced light shafts.**
+- **No night sky** (no stars or moon); the sun going below the horizon simply
+  gets dark.
+- The reference path tracer composites the real-time clouds instead of path
+  tracing them, so clouds have no ground truth to compare against.
+
 ### M7 — Terrain (XL)
 
 - Generation stages 1–8 with on-disk caching and per-stage debug views.
@@ -163,6 +276,26 @@ the real-time clouds are compared against the path-traced ones.
 **Done when:** a 16 km generated landscape with recognizable valleys, ridges and
 river beds can be flown over at target frame rate with traced shadows and GI, and
 no visible LOD popping.
+
+**Result:** mostly done, at 8 km rather than 16 km.
+
+- `tarn_terrain` generates an 8192 m coastal mountain landscape on the CPU at
+  2048 x 2048 samples: base landform, stream-power fluvial erosion, thermal
+  erosion, droplet hydraulic erosion, hydrology, a river through a lake to the
+  sea, material masks and scatter. Deterministic, about ten seconds, cached on
+  disk afterwards.
+- The ground is drawn as **full-resolution tiles** that are ordinary meshes
+  with their own acceleration structures. There is no quadtree, morphing or
+  geometric LOD; at this size none was needed for frame rate.
+- Terrain material: eight ground kinds blended per pixel from slope, altitude
+  and four masks, with scanned Poly Haven textures, distance-dependent tiling
+  to hide repetition, side projection (triplanar) on rock faces, wet ground near
+  water, and a canopy colour for distant forest.
+- Scatter: about 250,000 trees, 29,000 rocks and 250,000 ferns. Trees and
+  rocks have LOD chains (thinned cards, vertex clustering) ending in a baked
+  imposter for trees; rays see a simplified level.
+- **LOD switches are visible** as pops when flying fast, and the mid-distance
+  tree level looks thinner than the others.
 
 ### M8 — Water (XL)
 
@@ -179,6 +312,24 @@ no visible LOD popping.
 waves meet the beach without clipping; an object dropped in water makes ripples;
 real-time water is compared against the reference.
 
+**Result:** partial. Ocean, river and lake are in one scene and look good from
+above the surface; the interactive and optical extras are not built.
+
+- Ocean: wind-driven spectrum, three FFT cascades simulated on the GPU,
+  displacement with choppy crests, persistent foam from breaking waves, shore
+  foam and wave damping in shallow water from the terrain's depth.
+- Rivers and lakes: surface meshes built from the hydrology, carrying the
+  current's velocity so ripples drift downstream.
+- Optics: traced mirror reflections (all geometry near the camera, terrain
+  only beyond 140 m), refraction of the image behind the surface, depth-based
+  absorption and scattering, sun glint with roughness from unresolved ripples.
+- Water is a **forward pass drawn after lighting**. It is not in the G-buffer
+  or the acceleration structure, so it casts no shadows, does not appear in
+  other reflections, and **is absent from the reference path tracer**.
+- **Not built:** caustics, underwater rendering (the camera must stay above
+  water), waterfalls and white water, the interactive shallow-water window.
+- From high altitude the ocean's largest cascade can be seen to repeat.
+
 ### M9 — Real-time path tracing and Radiance Caching (L)
 
 - Multi-bounce real-time integrator sharing the hybrid signal path.
@@ -189,6 +340,19 @@ real-time water is compared against the reference.
 **Done when:** path-traced mode runs the landscape scene at the target frame
 rate, and switching cache backends is a runtime toggle.
 
+**Result:** partial: the integrator only.
+
+- `r.lighting=pathtraced` (P in the viewer) extends each indirect ray into a
+  full path: sun sampling at every hit, lobe selection as in the reference,
+  Russian roulette, `r.pathtraced.bounces` (default 3) surfaces deep. It shares
+  the hybrid mode's signals, denoiser and composite.
+- It runs the landscape well inside the frame budget (see the measurements
+  under M11).
+- **No radiance cache of either kind** (hash grid or FSR Radiance Caching) and
+  **no reservoir resampling**. The end of a path falls back to the same
+  screen-history lookup as the hybrid mode. Outdoors, with one sun and the
+  sky, the two modes look nearly identical; the difference would show indoors.
+
 ### M10 — Frame generation and presentation polish (M)
 
 - FSR frame-generation swapchain presenter, UI composition target.
@@ -198,6 +362,21 @@ rate, and switching cache backends is a runtime toggle.
 
 **Done when:** frame generation doubles presented frame rate with stable pacing,
 UI text stays sharp, and toggling it at runtime is glitch-free.
+
+**Result:** partial: frame generation works; the polish around it is not done.
+
+- `FrameGenerator` creates FSR's frame-generation swapchain in place of the
+  window's own, configures and dispatches the generation context each frame,
+  and shuts down in the order the SDK requires. Start the viewer with
+  `--set r.frame_generation=true`; G toggles it while running.
+- **Verified by counters only**: over test runs FSR reported one generated
+  frame per rendered frame (873 of each in a five-second run) and shut down
+  cleanly. Generated frames cannot be captured by the screenshot path, so
+  their image quality and pacing were **not inspected**. Please judge it by
+  eye.
+- **Not built:** Anti-Lag 2, a UI composition target (there is no UI), HDR,
+  asynchronous workloads, pacing measurements. Resizing the window while
+  frame generation is on is implemented but untested.
 
 ### M11 — Polish, performance and documentation (L)
 
@@ -210,6 +389,44 @@ UI text stays sharp, and toggling it at runtime is glitch-free.
 **Done when:** the showcase scene meets the performance targets in
 [00](design/00-overview.md), `cargo xtask check` is clean, and a newcomer can
 follow the guide from install to a rendered landscape.
+
+**Result:** partial.
+
+- The showcase is the island with a guided flight: out at sea at dawn, into
+  the bay, up the river to the lake, under the trees, over the forest, among
+  the peaks and back, with the sun rising as it goes. It starts by default;
+  T hands the camera over.
+- `cargo xtask check` is clean (formatting, clippy with warnings as errors,
+  all tests, documentation build with broken links as errors).
+- The guide covers install, the demo, settings, using the library and
+  troubleshooting.
+- Measured on the target machine (RX 9070 XT), release build, FSR quality
+  mode, forest stretch of the flight:
+
+  | Output | Rendered at | Mode | Frame rate |
+  | --- | --- | --- | --- |
+  | 1600 x 900 | 1067 x 600 | hybrid | about 180 fps |
+  | 1600 x 900 | 1067 x 600 | path traced, 3 bounces | about 170 fps |
+  | 2560 x 1440 | 1707 x 960 | hybrid | about 88 fps |
+
+- **Not built:** depth of field, motion blur, colour grading beyond contrast
+  and saturation, grass and ground cover, texture streaming, scalability
+  presets, examples beyond the viewer.
+
+## What is left
+
+In rough order of value for the look and the architecture:
+
+1. Grass and ground cover; the foreground is a flat textured carpet.
+2. Smoother LOD transitions (cross-fade), and a better mid-distance tree.
+3. FSR Ray Regeneration as the denoiser, then HDR output.
+4. Local lights with reservoir resampling, and a world-space radiance cache
+   (this is what would make the path-traced mode earn its name indoors).
+5. Water in the acceleration structure and the reference; underwater; caustics.
+6. The render graph, visibility buffer and GPU culling from the original
+   design, once scenes outgrow the CPU-culled path.
+7. Anti-Lag 2 and pacing validation for frame generation.
+8. Verify under the D3D12 debug layer once Graphics Tools is installed.
 
 ## Dependency order
 

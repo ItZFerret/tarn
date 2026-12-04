@@ -1,5 +1,8 @@
 # 01 — Architecture
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 ## Workspace layout
 
 A Cargo workspace. Dependencies only point downward in this list.

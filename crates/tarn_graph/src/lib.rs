@@ -9,4 +9,7 @@
 //!
 //! # Status
 //!
-//! Skeleton. The implementation lands in milestone **M2** (see `docs/PLAN.md`).
+//! Skeleton: **not implemented.** The first pass through the plan drew the
+//! frame as a fixed sequence of passes in `tarn_render` instead, which was
+//! enough for one pipeline. The graph remains the intended design for when
+//! features need to be combined freely; see `docs/design/11-as-built.md`.

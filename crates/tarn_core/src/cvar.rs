@@ -78,11 +78,9 @@ impl CVarValue {
                 _ => None,
             },
             CVarValue::Int(_) => text.parse().ok().map(CVarValue::Int),
-            CVarValue::Float(_) => text
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .map(CVarValue::Float),
+            CVarValue::Float(_) => {
+                text.parse::<f64>().ok().filter(|v| v.is_finite()).map(CVarValue::Float)
+            }
             CVarValue::Text(_) => Some(CVarValue::Text(text.to_owned())),
         }
     }
@@ -264,24 +262,13 @@ impl CVars {
         help: &'static str,
     ) -> CVar<T> {
         assert!(is_valid_name(name), "invalid cvar name {name:?}");
-        assert!(
-            !self.by_name.contains_key(name),
-            "cvar {name:?} registered twice"
-        );
+        assert!(!self.by_name.contains_key(name), "cvar {name:?} registered twice");
 
         let default = default.into_value();
         let index = u32::try_from(self.entries.len()).expect("too many cvars");
-        self.entries.push(CVarInfo {
-            name,
-            help,
-            value: default.clone(),
-            default,
-        });
+        self.entries.push(CVarInfo { name, help, value: default.clone(), default });
         self.by_name.insert(name, index);
-        CVar {
-            index,
-            marker: PhantomData,
-        }
+        CVar { index, marker: PhantomData }
     }
 
     /// Reads a cvar.
@@ -307,11 +294,7 @@ impl CVars {
             .get_mut(var.index as usize)
             .expect("cvar handle used with a registry that did not create it");
         let value = value.into_value();
-        assert_eq!(
-            value.kind(),
-            entry.value.kind(),
-            "cvar handle used with the wrong registry"
-        );
+        assert_eq!(value.kind(), entry.value.kind(), "cvar handle used with the wrong registry");
         entry.value = value;
     }
 
@@ -375,16 +358,12 @@ impl CVars {
 
     /// Looks up a cvar by name.
     pub fn find(&self, name: &str) -> Option<&CVarInfo> {
-        self.by_name
-            .get(name)
-            .map(|&index| &self.entries[index as usize])
+        self.by_name.get(name).map(|&index| &self.entries[index as usize])
     }
 
     /// Iterates over all cvars in alphabetical order.
     pub fn iter(&self) -> impl Iterator<Item = &CVarInfo> {
-        self.by_name
-            .values()
-            .map(|&index| &self.entries[index as usize])
+        self.by_name.values().map(|&index| &self.entries[index as usize])
     }
 
     /// The number of registered cvars.
@@ -411,9 +390,7 @@ fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.split('.').all(|group| {
             !group.is_empty()
-                && group
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && group.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         })
 }
 
@@ -509,10 +486,7 @@ mod tests {
         assert_eq!(cvars.get(a), 4);
         assert!(cvars.get(b));
 
-        let error = cvars
-            .load_str("a = 5\nb = maybe\n")
-            .unwrap_err()
-            .to_string();
+        let error = cvars.load_str("a = 5\nb = maybe\n").unwrap_err().to_string();
         assert!(error.contains("line 2"), "{error}");
         assert_eq!(cvars.get(a), 5, "lines before the error are applied");
 

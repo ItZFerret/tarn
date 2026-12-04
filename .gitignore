@@ -11,3 +11,6 @@
 /assets/cache/
 /captures/
 *.pso-cache
+
+# Downloaded CC0 assets (fetched by `cargo xtask assets`)
+/assets/polyhaven/

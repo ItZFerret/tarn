@@ -12,16 +12,45 @@ publish = false
 # Workspace crates. The other crates under crates/ are added here when something
 # first depends on them; the allowed layering is in docs/design/01-architecture.md.
 tarn_core = { path = "crates/tarn_core" }
+tarn_rhi = { path = "crates/tarn_rhi" }
+tarn_shader = { path = "crates/tarn_shader" }
+tarn_render = { path = "crates/tarn_render" }
+tarn_scene = { path = "crates/tarn_scene" }
+tarn_asset = { path = "crates/tarn_asset" }
+tarn_terrain = { path = "crates/tarn_terrain" }
+tarn_fsr = { path = "crates/tarn_fsr" }
 tarn = { path = "tarn" }
 
 # Third-party crates.
-glam = "0.34"
+glam = { version = "0.34", features = ["bytemuck"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracy-client = "0.19"
 winit = "0.30"
 sha2 = "0.10"
+md-5 = "0.10"
+gltf = { version = "1.4", default-features = false, features = [
+    "names",
+    "KHR_texture_transform",
+    "KHR_materials_emissive_strength",
+] }
+bytemuck = { version = "1.25", features = ["derive"] }
+bitflags = "2.13"
+raw-window-handle = "0.6"
+rayon = "1.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Direct3D_Dxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [workspace.lints.rust]
 # Every public item must be documented. This is the "fully documented" rule, enforced.
@@ -39,6 +68,14 @@ missing_safety_doc = "deny"
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 3
+
+# Terrain generation is a long CPU-bound batch job: always optimize it.
+[profile.dev.package.tarn_terrain]
+opt-level = 3
+
+# So are decoding images and building levels of detail while loading.
+[profile.dev.package.tarn_asset]
 opt-level = 3
 
 [profile.release]

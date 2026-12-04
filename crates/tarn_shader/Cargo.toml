@@ -7,7 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Added as the crate is implemented. Allowed layers: docs/design/01-architecture.md.
+tarn_core.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+windows.workspace = true
 
 [lints]
 workspace = true

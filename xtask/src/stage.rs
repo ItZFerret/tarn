@@ -46,9 +46,7 @@ pub(crate) fn stage(release: bool) -> Result<()> {
     // DirectX 12 Agility SDK.
     let agility = fetch::agility_bin_dir();
     if !agility.join("D3D12Core.dll").exists() {
-        return Err(
-            "the Agility SDK has not been downloaded; run `cargo xtask fetch` first".into(),
-        );
+        return Err("the Agility SDK has not been downloaded; run `cargo xtask fetch` first".into());
     }
     for name in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
         copy(&agility.join(name), &output.join(AGILITY_SUBDIR).join(name))?;
@@ -57,10 +55,7 @@ pub(crate) fn stage(release: bool) -> Result<()> {
     // AMD FSR. Optional: the renderer reports FSR as unavailable without it.
     match util::setting("FSR_SDK_DIR") {
         Some(sdk) => {
-            let signed = Path::new(&sdk)
-                .join("Kits")
-                .join("FidelityFX")
-                .join("signedbin");
+            let signed = Path::new(&sdk).join("Kits").join("FidelityFX").join("signedbin");
             let dlls = fsr_dx12_dlls(&signed)?;
             if dlls.is_empty() {
                 return Err(format!("no FSR DirectX 12 DLLs found in {}", signed.display()).into());
@@ -76,10 +71,7 @@ pub(crate) fn stage(release: bool) -> Result<()> {
         ),
     }
 
-    println!(
-        "xtask: staged {total} files into {} ({copied} copied)",
-        output.display()
-    );
+    println!("xtask: staged {total} files into {} ({copied} copied)", output.display());
     Ok(())
 }
 
@@ -102,20 +94,14 @@ fn dxc_dir() -> Result<PathBuf> {
         return if dir.join("dxcompiler.dll").exists() {
             Ok(dir)
         } else {
-            Err(format!(
-                "DXC_DIR is set to {} but dxcompiler.dll is not there",
-                dir.display()
-            )
-            .into())
+            Err(format!("DXC_DIR is set to {} but dxcompiler.dll is not there", dir.display())
+                .into())
         };
     }
 
     let program_files = std::env::var_os("ProgramFiles(x86)")
         .ok_or("ProgramFiles(x86) is not set; set DXC_DIR to locate dxcompiler.dll")?;
-    let bin = Path::new(&program_files)
-        .join("Windows Kits")
-        .join("10")
-        .join("bin");
+    let bin = Path::new(&program_files).join("Windows Kits").join("10").join("bin");
 
     let mut candidates: Vec<(Vec<u32>, PathBuf)> = fs::read_dir(&bin)
         .map_err(|_| {
@@ -129,19 +115,14 @@ fn dxc_dir() -> Result<PathBuf> {
         .filter_map(|entry| {
             let version = parse_version(entry.file_name().to_str()?)?;
             let dir = entry.path().join("x64");
-            dir.join("dxcompiler.dll")
-                .exists()
-                .then_some((version, dir))
+            dir.join("dxcompiler.dll").exists().then_some((version, dir))
         })
         .collect();
     candidates.sort();
 
     candidates.pop().map(|(_, dir)| dir).ok_or_else(|| {
-        format!(
-            "no Windows SDK under {} contains dxcompiler.dll; set DXC_DIR",
-            bin.display()
-        )
-        .into()
+        format!("no Windows SDK under {} contains dxcompiler.dll; set DXC_DIR", bin.display())
+            .into()
     })
 }
 
@@ -157,11 +138,7 @@ fn fsr_dx12_dlls(signed: &Path) -> Result<Vec<PathBuf>> {
     let mut dlls: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_fsr_dx12_dll)
-        })
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(is_fsr_dx12_dll))
         .collect();
     dlls.sort();
     Ok(dlls)
@@ -177,16 +154,10 @@ mod tests {
 
     #[test]
     fn versions_sort_numerically() {
-        let mut versions = [
-            parse_version("10.0.9.0"),
-            parse_version("10.0.26100.0"),
-            parse_version("10.0.100.0"),
-        ];
+        let mut versions =
+            [parse_version("10.0.9.0"), parse_version("10.0.26100.0"), parse_version("10.0.100.0")];
         versions.sort();
-        assert_eq!(
-            versions.last().unwrap().as_deref(),
-            Some(&[10, 0, 26100, 0][..])
-        );
+        assert_eq!(versions.last().unwrap().as_deref(), Some(&[10, 0, 26100, 0][..]));
         assert_eq!(parse_version("x64"), None);
         assert_eq!(parse_version("10.0.x"), None);
     }

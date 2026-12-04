@@ -2,35 +2,93 @@
 
 *Working name. A tarn is a mountain lake — terrain, water and sky in one word.*
 
-Tarn is a custom real-time renderer written in Rust, built for natural landscapes:
-ray-traced and path-traced lighting, volumetric clouds, procedurally generated
-terrain, simulated oceans and rivers, and the full AMD FSR "Redstone" stack
-(ML upscaling, ML frame generation, Ray Regeneration denoising, Radiance Caching).
+Tarn is a custom real-time renderer written in Rust for natural landscapes:
+ray-traced lighting, a real-time path-traced mode and a reference path tracer,
+a physically based sky with volumetric clouds, a procedurally generated and
+eroded island with forests, an FFT-simulated ocean, a river and a lake, and AMD
+FSR 4 upscaling and frame generation. It targets Direct3D 12 on Windows 11.
 
-**Status: milestone M0 (foundations) is complete.** The workspace builds, the
-checks pass and the viewer opens a window. Rendering starts with M1; see the
-[plan](docs/PLAN.md).
+**Status:** a first pass through every milestone of the [plan](docs/PLAN.md) is
+finished and the demo landscape runs end to end. Several milestones are
+*partial*; the plan's status table and [As built](docs/design/11-as-built.md)
+say exactly what is and is not there.
 
-## Quick start
+## Run the demo
 
 ```powershell
 cargo xtask fetch
 ```
 
 ```powershell
-cargo xtask run
+cargo xtask assets
 ```
 
-The first command downloads the pinned DirectX 12 Agility SDK (once). The second
-copies the runtime DLLs into place and starts the viewer. Full instructions are
-in the [guide](docs/guide/00-getting-started.md).
+```powershell
+cargo xtask run --release
+```
+
+The first command downloads the pinned DirectX 12 Agility SDK. The second
+downloads the demo's models and textures (about 450 MB of CC0 scans from Poly
+Haven). The third builds and starts the viewer. The first start generates the
+terrain, which takes around ten seconds; later starts load it from a cache.
+
+The viewer opens on a guided flight around the island: in from the sea at
+dawn, up the river to the lake, under the trees, over the forest and among the
+peaks, with the sun climbing as it goes.
+
+| Key | Effect |
+| --- | --- |
+| `T` | Take over the camera, or hand it back to the guided flight |
+| `W` `A` `S` `D`, `Q` `E` | Move; down and up |
+| Right mouse button | Hold to look around |
+| `Shift` / `Ctrl` | Move faster / slower |
+| `P` | Lighting: hybrid → path traced → reference |
+| `G` | Pause or resume FSR frame generation (needs `--set r.frame_generation=true`) |
+| `N` | Denoiser on / off |
+| `F1` – `F9` | Final image, then debug views: albedo, normals, roughness, depth, motion, sun shadow, indirect diffuse, indirect specular |
+| `[` `]` | Darker / brighter |
+| `X` | Automatic exposure on / off |
+| `Esc` | Quit |
+
+Things to try:
+
+```powershell
+cargo xtask run --release -- --set r.frame_generation=true
+```
+
+```powershell
+cargo xtask run --release -- --set r.lighting=pathtraced
+```
+
+```powershell
+cargo xtask run --release -- --set app.tour=false --set sun.elevation=8 --set clouds.coverage=0.6
+```
+
+More in the guide: [the demo](docs/guide/02-the-demo.md) and
+[every setting](docs/guide/01-cvars-and-logging.md).
+
+## What is in it
+
+| Area | Built | Not built yet |
+| --- | --- | --- |
+| Lighting | Traced sun shadows, one-bounce diffuse and specular GI, own denoiser; real-time multi-bounce path tracing; progressive reference path tracer | Local lights, radiance caches, FSR Ray Regeneration |
+| AMD FSR | FSR 4 upscaling in every quality mode; frame generation | Anti-Lag 2, HDR, Ray Regeneration, Radiance Caching |
+| Sky | Physically based atmosphere, time of day, volumetric clouds with shadows | Night sky, volumetric fog and light shafts |
+| Terrain | CPU generation with fluvial, thermal and hydraulic erosion and hydrology; layered scanned materials; 250,000 trees with LODs and baked imposters | Geometric terrain LOD, grass, regions beyond 8 km |
+| Water | FFT ocean with foam and shore interaction; river and lake with flow; traced reflections, refraction, absorption | Underwater, caustics, waterfalls, interactive ripples |
+| Display | Automatic exposure, bloom, AgX tone mapping | HDR output, depth of field, motion blur |
+
+Measured on a Radeon RX 9070 XT in the forest stretch of the flight, release
+build, FSR quality mode: about 180 fps at 1600 x 900 and about 88 fps at
+2560 x 1440, before frame generation.
 
 ## Documents
 
 | Document | What it covers |
 | --- | --- |
-| [docs/PLAN.md](docs/PLAN.md) | Milestones, exit criteria, prerequisites, risks, decisions |
+| [docs/PLAN.md](docs/PLAN.md) | Milestones, what each delivered, what is left |
 | [docs/guide](docs/guide/README.md) | How to build, run and use Tarn |
+| [11 As built](docs/design/11-as-built.md) | The renderer as it actually is, against the design |
 | [00 Overview](docs/design/00-overview.md) | Goals, non-goals, target hardware, key decisions and why |
 | [01 Architecture](docs/design/01-architecture.md) | Workspace layout, layering, public API, threading, documentation and testing standards |
 | [02 RHI](docs/design/02-rhi.md) | The Direct3D 12 hardware layer |
@@ -42,6 +100,16 @@ in the [guide](docs/guide/00-getting-started.md).
 | [08 Terrain](docs/design/08-terrain.md) | Procedural generation, erosion, hydrology, terrain rendering |
 | [09 Water](docs/design/09-water.md) | Ocean, rivers, lakes, interactive simulation |
 | [10 Post and display](docs/design/10-post-and-display.md) | Exposure, tonemapping, HDR output, post effects |
+
+Pages 00 to 10 are the design and describe more than is built; page 11 is the
+honest account. The API reference is `cargo xtask doc --open`. Every shader
+under `shaders/` starts with a plain-language explanation of what it does.
+
+## Assets
+
+The demo's models and textures are from [Poly Haven](https://polyhaven.com),
+licensed CC0. They are downloaded by `cargo xtask assets`, not committed;
+[assets/CREDITS.md](assets/CREDITS.md) lists every asset and its authors.
 
 ## Target machine
 

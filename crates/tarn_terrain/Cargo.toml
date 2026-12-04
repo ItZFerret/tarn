@@ -7,7 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Added as the crate is implemented. Allowed layers: docs/design/01-architecture.md.
+# Allowed layers: docs/design/01-architecture.md. The generator is pure CPU code
+# and only needs vector math and a thread pool.
+glam.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+# Only the `preview` example uses this, to write PNG debug views.
+image.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,8 @@
 # 06 — AMD FSR integration
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 Based on the **AMD FSR SDK 2.4.0 "Redstone"** found at
 the folder `FSR_SDK_DIR` names (see `local.env.example`). Facts in this page come from that
 SDK's documentation and headers.

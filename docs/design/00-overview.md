@@ -1,5 +1,8 @@
 # 00 — Overview
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 ## Vision
 
 A renderer that makes large natural landscapes look real and run fast: mountains

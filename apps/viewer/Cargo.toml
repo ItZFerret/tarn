@@ -12,6 +12,7 @@ tracy = ["tarn/tracy"]
 
 [dependencies]
 tarn.workspace = true
+image.workspace = true
 tracing.workspace = true
 winit.workspace = true
 

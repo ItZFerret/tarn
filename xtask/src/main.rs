@@ -10,14 +10,18 @@
 //! | `fmt` | Formats all code. |
 //! | `doc` | Builds the API documentation. |
 //! | `fetch` | Downloads pinned third-party binaries (the DirectX 12 Agility SDK). |
+//! | `assets` | Downloads the pinned CC0 models and textures of the demo (Poly Haven). |
 //! | `stage` | Copies runtime DLLs (DXC, Agility SDK, AMD FSR) next to the built executables. |
 //! | `run` | Stages, then runs the viewer. |
+//! | `image` | Crops, compares and diffs captured screenshots. |
 //!
 //! Machine-specific paths come from environment variables or the git-ignored
 //! `local.env` file at the repository root; see `local.env.example`.
 
+mod assets;
 mod check;
 mod fetch;
+mod image_tools;
 mod stage;
 mod util;
 
@@ -35,9 +39,15 @@ Commands:
   fmt                 Format all code
   doc [--open]        Build the API documentation
   fetch               Download pinned third-party binaries (Agility SDK)
+  assets              Download the demo's CC0 models and textures (Poly Haven)
   stage [--release]   Copy runtime DLLs next to the built executables
   run [--release] [-- <viewer args>]
                       Stage, then run the viewer
+  image crop <in> <out> <x> <y> <w> <h> [scale]
+  image compare <a> <b> <out> [<x> <y> <w> <h> [scale]]
+  image diff <a> <b> [<out>]
+                      Inspect captured screenshots: enlarge a region, put two
+                      captures side by side, or measure how much they differ
   help                Show this message
 
 Settings (environment variable, or a line in local.env):
@@ -79,6 +89,10 @@ fn run(args: &[String]) -> Result<()> {
             expect_no_args(rest)?;
             fetch::fetch()
         }
+        "assets" => {
+            expect_no_args(rest)?;
+            assets::assets()
+        }
         "stage" => {
             let release = parse_flag(rest, "--release")?;
             stage::stage(release)
@@ -92,6 +106,7 @@ fn run(args: &[String]) -> Result<()> {
             stage::stage(release)?;
             stage::run_viewer(release, viewer_args)
         }
+        "image" => image_tools::run(rest),
         "help" | "--help" | "-h" => {
             print!("{HELP}");
             Ok(())
@@ -110,9 +125,5 @@ fn parse_flag(args: &[String], flag: &str) -> Result<bool> {
 }
 
 fn expect_no_args(args: &[String]) -> Result<()> {
-    if args.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("unexpected arguments {args:?}").into())
-    }
+    if args.is_empty() { Ok(()) } else { Err(format!("unexpected arguments {args:?}").into()) }
 }

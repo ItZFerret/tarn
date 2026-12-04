@@ -21,7 +21,6 @@ prints every cvar with its current value and a one-line description.
 | The command line | `--set name=value`, repeatable |
 | A config file | Lines of `name = value`; `#` starts a comment. Loaded with `CVars::load_str` |
 | Code | Through the typed handle returned at registration |
-| The viewer console | Arrives with the debug UI in M1 |
 
 Values are checked: setting an integer cvar to `fast`, or naming a cvar that
 does not exist, is an error that names the problem. Booleans accept
@@ -34,9 +33,12 @@ the subsystem:
 
 | Prefix | Subsystem |
 | --- | --- |
-| `app.` | The application: window, input |
-| `r.` | Rendering |
-| `fsr.` | Upscaling and frame generation |
+| `app.` | The application: window, scene, guided flight |
+| `r.` | Rendering: lighting mode, upscaling, frame generation, exposure, debug views |
+| `sun.`, `sky.`, `clouds.` | Time of day and weather |
+| `ocean.` | The sea: level, wind, wave shape |
+
+[The demo](02-the-demo.md) lists the ones worth playing with.
 
 ### Adding one in code
 
@@ -77,5 +79,7 @@ unless the `tracy` feature is enabled:
 cargo run --package viewer --features tracy
 ```
 
-Then connect with the Tracy profiler UI. GPU timings per render pass arrive with
-the render graph in M2.
+Then connect with the Tracy profiler UI.
+
+GPU timings per render pass are shown in the viewer's title bar and printed to
+the log when it closes.

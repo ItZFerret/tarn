@@ -7,7 +7,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+tarn_asset.workspace = true
 tarn_core.workspace = true
+tarn_render.workspace = true
+tarn_rhi.workspace = true
+tarn_scene.workspace = true
+tarn_terrain.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+winit.workspace = true
 
 [lints]
 workspace = true

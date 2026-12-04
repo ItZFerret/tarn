@@ -1,5 +1,8 @@
 # 03 — Render graph and shaders
 
+> **Design page.** This describes the intended renderer. Where the code differs,
+> [11 As built](11-as-built.md) says how.
+
 ## Render graph (`tarn_graph`)
 
 Each frame, every feature declares the passes it needs. The graph then decides
