@@ -152,6 +152,7 @@ fn build(
         Recipe::Compute(desc) => {
             let shader = compiler.compile(desc)?;
             let pipeline = device.create_compute_pipeline(&desc.path, &shader.bytes)?;
+            device.expect_pass_constants(pipeline, shader.pass_constants);
             Ok((pipeline, shader.dependencies))
         }
         Recipe::Raster(desc) => {
@@ -173,6 +174,7 @@ fn build(
                 cull: desc.cull,
                 blend: desc.blend,
             })?;
+            device.expect_pass_constants(pipeline, vertex.pass_constants.max(pixel.pass_constants));
             let mut dependencies = vertex.dependencies;
             dependencies.extend(pixel.dependencies);
             Ok((pipeline, dependencies))

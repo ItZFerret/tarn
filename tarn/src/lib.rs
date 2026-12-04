@@ -46,16 +46,22 @@
 //! # }
 //! ```
 
+/// The immediate-mode UI library whose output
+/// [`Renderer::render_overlay`] draws, re-exported so that applications use
+/// the same version.
+pub use egui;
 pub use tarn_core::{Error, Result, cvar, handle, log, math, profile, profile_scope};
+pub use tarn_render::{AntiLag, IntervalStats, PacingLog, PacingReport};
 pub use tarn_render::{
-    AutoExposure, DebugView, FrameGenerator, GenerationFrame, LightingMode, RenderSettings,
-    Renderer, RendererDesc, UpscaleQuality, Upscaling, View,
+    AutoExposure, DebugView, DepthOfField, FrameGenerator, GenerationFrame, HdrOutput,
+    LightingMode, Preset, RenderSettings, Renderer, RendererDesc, UpscaleQuality, Upscaling, View,
 };
-pub use tarn_rhi::{Device, DeviceDesc, GpuTiming, Swapchain};
+pub use tarn_rhi::{Device, DeviceDesc, DisplayInfo, GpuTiming, Swapchain};
 pub use tarn_scene::{
-    Atmosphere, Camera, Clouds, Environment, GROUND_KINDS, Ground, GroundLayer, GroundTextures,
-    ImageData, InlandWater, InstanceId, Landscape, Material, MaterialId, MeshData, MeshId, Ocean,
-    Sun, TextureId, Vertex,
+    Atmosphere, Calendar, Camera, Climate, Clouds, Environment, Fog, Foliage, GROUND_KINDS, Ground,
+    GroundLayer, GroundTextures, ImageData, InlandWater, InstanceId, Landscape, Light, Material,
+    MaterialId, MeshData, MeshId, Moon, NightSky, Ocean, Precipitation, Spot, Sun, Surfaces,
+    TextureId, Vertex, Weather,
 };
 
 pub mod props;
@@ -90,13 +96,14 @@ pub mod prelude {
     pub use tarn_core::math::*;
     pub use tarn_core::{CVar, CVars, Error, Handle, Pool, Result};
     pub use tarn_render::{
-        AutoExposure, DebugView, LightingMode, RenderSettings, Renderer, RendererDesc,
-        UpscaleQuality, Upscaling, View,
+        AutoExposure, DebugView, DepthOfField, HdrOutput, LightingMode, Preset, RenderSettings,
+        Renderer, RendererDesc, UpscaleQuality, Upscaling, View,
     };
-    pub use tarn_rhi::{Device, DeviceDesc, Format, Swapchain};
+    pub use tarn_rhi::{Device, DeviceDesc, DisplayInfo, Format, Swapchain};
     pub use tarn_scene::{
-        Atmosphere, Camera, Clouds, Environment, Ground, GroundLayer, GroundTextures, ImageData,
-        InlandWater, InstanceId, Landscape, Material, MaterialId, MeshData, MeshId, Ocean, Sun,
-        TextureId,
+        Atmosphere, Calendar, Camera, Climate, Clouds, Environment, Fog, Foliage, Ground,
+        GroundLayer, GroundTextures, ImageData, InlandWater, InstanceId, Landscape, Light,
+        Material, MaterialId, MeshData, MeshId, Moon, NightSky, Ocean, Precipitation, Spot, Sun,
+        Surfaces, TextureId, Weather,
     };
 }

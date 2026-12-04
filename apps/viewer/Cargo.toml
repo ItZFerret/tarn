@@ -9,12 +9,15 @@ publish.workspace = true
 [features]
 # Enables Tracy profiling instrumentation throughout the renderer.
 tracy = ["tarn/tracy"]
+# Experimental: AMD FSR Radiance Caching (preview SDK). Off: its first run hung the GPU.
+radiance-cache = ["tarn/radiance-cache"]
 
 [dependencies]
 tarn.workspace = true
 image.workspace = true
 tracing.workspace = true
 winit.workspace = true
+egui-winit.workspace = true
 
 [lints]
 workspace = true

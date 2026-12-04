@@ -13,6 +13,7 @@ tarn_render.workspace = true
 tarn_rhi.workspace = true
 tarn_scene.workspace = true
 tarn_terrain.workspace = true
+egui.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -24,3 +25,5 @@ workspace = true
 [features]
 # Enables Tracy profiling instrumentation.
 tracy = ["tarn_core/tracy"]
+# Experimental: AMD FSR Radiance Caching (preview SDK). Off: its first run hung the GPU.
+radiance-cache = ["tarn_render/radiance-cache"]

@@ -16,19 +16,27 @@
 mod clouds;
 mod frame;
 mod landscape;
+mod lens;
 mod lighting;
+mod local_lights;
 mod ocean;
+mod overlay;
 mod pipelines;
 mod post;
+mod radiance_cache;
+mod ray_regeneration;
 mod renderer;
 mod scene;
 mod sky;
 mod targets;
+mod weather;
 
 pub use pipelines::{PipelineId, Pipelines, RasterDesc};
 pub use post::AutoExposure;
 pub use renderer::{
-    DebugView, LightingMode, RenderSettings, Renderer, RendererDesc, Upscaling, View,
+    DebugView, DepthOfField, HdrOutput, LightingMode, Preset, RenderSettings, Renderer,
+    RendererDesc, Upscaling, View,
 };
 pub use tarn_fsr::Quality as UpscaleQuality;
+pub use tarn_fsr::{AntiLag, IntervalStats, PacingLog, PacingReport};
 pub use tarn_fsr::{FrameGenerator, GenerationFrame};

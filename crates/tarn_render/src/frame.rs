@@ -63,6 +63,20 @@ pub(crate) struct FrameConstants {
 
     pub(crate) terrain_extent: Vec4,
     pub(crate) terrain_params: Vec4,
+
+    pub(crate) moon_direction: Vec4,
+    pub(crate) moon_radiance: Vec4,
+    pub(crate) celestial: Vec4,
+    pub(crate) night_sky: Vec4,
+    pub(crate) season: Vec4,
+    pub(crate) weather: Vec4,
+    pub(crate) fog: Vec4,
+    pub(crate) wind: Vec4,
+
+    pub(crate) inland_water_level: u32,
+    pub(crate) light_buffer: u32,
+    pub(crate) light_count: u32,
+    pub(crate) _pad: u32,
 }
 
 /// `(width, height, 1 / width, 1 / height)`.
@@ -83,8 +97,8 @@ mod tests {
 
     #[test]
     fn layout_matches_the_shader() {
-        // 8 matrices, 16 vectors, 5 rows of four 32-bit scalars.
-        assert_eq!(size_of::<FrameConstants>(), 8 * 64 + 16 * 16 + 5 * 16);
+        // 8 matrices, 24 vectors, 6 rows of four 32-bit scalars.
+        assert_eq!(size_of::<FrameConstants>(), 8 * 64 + 24 * 16 + 6 * 16);
     }
 
     #[test]

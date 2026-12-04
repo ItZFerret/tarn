@@ -1,8 +1,11 @@
 // Puts the frame's lighting together: analytic sun reflection scaled by the
 // denoised shadow, plus denoised indirect light multiplied back by the
-// surface's albedo, plus emission; sky where there is no surface.
+// surface's albedo, plus emission; sky where there is no surface. Under
+// water, sunlight is focused into caustics and both it and skylight are
+// dimmed by the water above (see water/underwater.hlsl).
 #include "geometry/gbuffer_output.hlsl"
 #include "sky/sky.hlsl"
+#include "water/underwater.hlsl"
 
 cbuffer Pass : register(b2)
 {
@@ -14,7 +17,7 @@ cbuffer Pass : register(b2)
     uint p_debug_view;
     uint p_clouds;         // Texture2D<float4>, half resolution, or INVALID_INDEX
     uint p_cloud_distance; // Texture2D<float>, kilometers
-    uint p_pad0;
+    uint p_local_lights;   // Texture2D<float4>, exposed direct light from local lights (lighting/restir.hlsl), or INVALID_INDEX
 };
 
 [numthreads(8, 8, 1)]
@@ -35,7 +38,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float3 direction = normalize(world_from_depth(uv, 0.5) - g_frame.camera_position.xyz);
         float4 clouds = clouds_in_front(p_clouds, p_cloud_distance, uv, 1.0e9);
-        float3 sky = atmosphere_radiance(direction) + sun_disc_radiance(direction);
+        float3 sky = atmosphere_radiance(direction) + celestial_radiance(direction);
         output[pixel] = float4(expose(sky * clouds.a + clouds.rgb), 1.0);
         return;
     }
@@ -48,10 +51,15 @@ void main(uint3 id : SV_DispatchThreadID)
     BrdfEval sun = evaluate_brdf(surface, view, g_frame.sun_direction.xyz);
     float3 specular_albedo = specular_albedo_estimate(surface.f0, surface.roughness, max(dot(surface.normal, view), 1e-4));
 
-    float3 radiance = (sun.diffuse + sun.specular) * sun_illuminance(surface.position) * visibility;
-    radiance += surface.diffuse_albedo * (1.0 - specular_albedo) * indirect_diffuse;
-    radiance += specular_albedo * indirect_specular;
+    float3 radiance = (sun.diffuse + sun.specular) * sun_illuminance(surface.position) * visibility * underwater_sunlight(surface.position);
+    float3 indirect = surface.diffuse_albedo * (1.0 - specular_albedo) * indirect_diffuse + specular_albedo * indirect_specular;
+    radiance += indirect * underwater_skylight(surface.position);
     radiance += surface.emissive;
+    if (p_local_lights != INVALID_INDEX)
+    {
+        Texture2D<float4> local_lights = ResourceDescriptorHeap[p_local_lights];
+        radiance += unexpose(local_lights[pixel].rgb);
+    }
     float surface_distance = distance(g_frame.camera_position.xyz, surface.position);
     radiance = apply_aerial_perspective(radiance, uv, surface_distance);
     float4 clouds = clouds_in_front(p_clouds, p_cloud_distance, uv, surface_distance);

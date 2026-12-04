@@ -15,6 +15,10 @@
 // How much is reflected versus refracted follows the Fresnel equations: water
 // is nearly transparent looking straight down and a mirror at a glancing
 // angle.
+//
+// From under the water (see shade_water_from_below()) the surface is a
+// window onto the sky straight overhead and a mirror of the water itself
+// everywhere else.
 #ifndef TARN_WATER_SHADING_HLSL
 #define TARN_WATER_SHADING_HLSL
 
@@ -57,18 +61,6 @@ float water_reflectance(float n_dot_v, float sigma)
     return WATER_F0 + (1.0 - WATER_F0) * mean;
 }
 
-// Light arriving on a horizontal surface from the whole sky (lux),
-// estimated from a few directions.
-float3 sky_irradiance()
-{
-    float3 sun = g_frame.sun_direction.xyz;
-    float3 side = normalize(float3(sun.x, 0.0, sun.z) + float3(1e-4, 0.0, 0.0));
-    float3 radiance = 0.4 * sky_radiance(float3(0.0, 1.0, 0.0));
-    radiance += 0.3 * sky_radiance(normalize(side + float3(0.0, 0.7, 0.0)));
-    radiance += 0.3 * sky_radiance(normalize(float3(0.0, 0.7, 0.0) - side));
-    return radiance * PI;
-}
-
 // What a mirror ray from the water sees.
 //
 // Nearby, that is everything: the trees on the bank stand on their heads in
@@ -91,7 +83,7 @@ float3 water_reflection(float3 origin, float3 direction, inout Rng rng)
         return sky_radiance(direction);
     }
     Surface surface = surface_from_hit(hit, direction, 2.0);
-    float3 radiance = surface.emissive + shade_sun(surface, -direction, rng);
+    float3 radiance = surface.emissive + shade_direct(surface, -direction, rng);
     radiance += surface.diffuse_albedo * ambient_light(surface.normal);
     g_ray_mask = RAY_MASK_ALL;
     // Distant shores fade into the haze, like they do when seen directly.
@@ -109,9 +101,47 @@ float foam_pattern(float2 position, float scale)
     return saturate(a.g * 0.65 + b.b * 0.35);
 }
 
+// Radiance (nits) leaving the surface downward toward a camera under the
+// water, before the water between them dims it (water/underwater_view.hlsl
+// does that for every pixel).
+float3 shade_water_from_below(WaterPoint water, WaterScreen screen, float3 view)
+{
+    // Seen from below the surface faces down.
+    float3 normal = -water.normal;
+    if (dot(normal, view) < 0.05)
+        normal = normalize(normal + view * (0.05 - dot(normal, view)));
+    float3 sun = g_frame.sun_direction.xyz;
+    float3 sunlight = sun_illuminance(water.position) * max(sun.y, 0.0);
+    float3 skylight = sky_irradiance();
+    // The body of the water, lit from above: what the surface mirrors.
+    float3 water_body = screen.scatter.rgb * (sunlight + skylight) * INV_PI;
+
+    // Light from above leaves the water only within about 49 degrees of
+    // straight up (Snell's window); beyond that the surface reflects
+    // everything back down.
+    float3 out_of_water = refract(-view, normal, WATER_IOR);
+    if (all(out_of_water == 0.0))
+        return water_body;
+    float cos_out = saturate(dot(out_of_water, -normal));
+    float fresnel = WATER_F0 + (1.0 - WATER_F0) * pow5(1.0 - cos_out);
+    float3 sky = atmosphere_radiance(out_of_water);
+    // The sun through the ripples: a soft spot rather than a sharp disc.
+    float spread = 0.004 + water.variance;
+    float to_sun = dot(out_of_water, sun);
+    sky += sun_illuminance(water.position) * exp((to_sun - 1.0) / spread) / (TAU * spread);
+    // Radiance squeezed into the denser water grows by the square of its
+    // refractive index.
+    float3 window = sky * (WATER_IOR * WATER_IOR);
+    return lerp(window, water_body, fresnel);
+}
+
 // Radiance (nits) leaving the water toward the camera at `pixel`.
 float3 shade_water(WaterPoint water, WaterScreen screen, float2 pixel)
 {
+    bool fresh;
+    if (camera_submersion(fresh) > 0.0)
+        return shade_water_from_below(water, screen, normalize(g_frame.camera_position.xyz - water.position));
+
     Texture2D<float4> opaque_color = ResourceDescriptorHeap[screen.opaque_color];
     Texture2D<float> opaque_depth = ResourceDescriptorHeap[screen.opaque_depth];
 
@@ -121,9 +151,13 @@ float3 shade_water(WaterPoint water, WaterScreen screen, float2 pixel)
     float2 uv = pixel * g_frame.render_size.zw;
     Rng rng = rng_init(uint2(pixel), g_frame.frame_index);
 
+    // Rain drops landing on the water ring it with ripples (fading out with
+    // distance, where they are far smaller than a pixel).
+    float3 normal = water.normal;
+    float2 ripples = rain_ripples(water.position.xz) * saturate(1.0 - view_distance / 120.0);
+    normal = normalize(normal + float3(ripples.x, 0.0, ripples.y));
     // A normal tilted away from the viewer would reflect what is under the
     // water; lean it back until it faces them.
-    float3 normal = water.normal;
     float n_dot_v = dot(normal, view);
     if (n_dot_v < 0.03)
     {
@@ -183,9 +217,10 @@ float3 shade_water(WaterPoint water, WaterScreen screen, float2 pixel)
     float path = depth_there > 0.0 ? max(linear_depth(depth_there) - water.view_depth, 0.0) * view_distance / water.view_depth : 1.0e4;
     float3 behind = depth_there > 0.0 ? unexpose(opaque_color.SampleLevel(g_linear_clamp, refracted_uv, 0.0).rgb) : 0.0;
 
-    // Light is absorbed on the way down to the bed and again on the way
+    // What lies under the water was lit through it already (see
+    // water/underwater.hlsl); here the light is absorbed again on its way
     // back up to the eye.
-    float3 transmittance = exp(-screen.absorption.rgb * path * 1.6);
+    float3 transmittance = exp(-screen.absorption.rgb * path);
     float3 downwelling = sunlight * max(sun_direction.y, 0.0) * (1.0 - WATER_F0) + skylight;
     float3 scattered = screen.scatter.rgb * downwelling * INV_PI;
     // Sunlight shining through the thin top of a wave toward the viewer

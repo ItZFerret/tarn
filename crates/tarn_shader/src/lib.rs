@@ -34,7 +34,12 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use tarn_core::{Error, Result};
 use tracing::{debug, warn};
+use windows::Win32::Graphics::Direct3D::D3D_SIT_CBUFFER;
 use windows::Win32::Graphics::Direct3D::Dxc::*;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_SHADER_BUFFER_DESC, D3D12_SHADER_DESC, D3D12_SHADER_INPUT_BIND_DESC,
+    ID3D12ShaderReflection,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, s, w};
 
@@ -100,11 +105,18 @@ pub struct Shader {
     pub bytes: Vec<u8>,
     /// Every file the shader was built from: the source and all it includes.
     pub dependencies: Vec<PathBuf>,
+    /// Size in bytes of the pass constants it reads (the constant buffer at
+    /// register `b2`, rounded up to 16 bytes), or 0 if it has none or its
+    /// reflection could not be read. Renderers pass this on to
+    /// `Device::expect_pass_constants`, so that a shader changed on disk
+    /// cannot read past the constants an older program gives it.
+    pub pass_constants: u32,
 }
 
 /// The shader compiler.
 pub struct Compiler {
     compiler: IDxcCompiler3,
+    utils: IDxcUtils,
     include_handler: IDxcIncludeHandler,
     root: PathBuf,
     cache: Option<PathBuf>,
@@ -133,7 +145,7 @@ impl Compiler {
         // SAFETY: `DxcCreateInstance` has the signature above in every DXC
         // release; the library is never unloaded, so the function pointer and
         // the objects it creates stay valid.
-        let (compiler, include_handler) = unsafe {
+        let (compiler, utils, include_handler) = unsafe {
             let library = LoadLibraryW(w!("dxcompiler.dll")).map_err(|e| {
                 Error::Shader(format!(
                     "dxcompiler.dll could not be loaded ({e}). Run `cargo xtask stage`."
@@ -156,9 +168,9 @@ impl Compiler {
             let include_handler = utils
                 .CreateDefaultIncludeHandler()
                 .map_err(|e| Error::Shader(format!("creating the include handler failed: {e}")))?;
-            (compiler, include_handler)
+            (compiler, utils, include_handler)
         };
-        Ok(Self { compiler, include_handler, root, cache })
+        Ok(Self { compiler, utils, include_handler, root, cache })
     }
 
     /// The directory shader paths are relative to.
@@ -184,7 +196,8 @@ impl Compiler {
         if let Some(path) = &cached
             && let Ok(bytes) = fs::read(path)
         {
-            return Ok(Shader { bytes, dependencies });
+            let pass_constants = self.pass_constants_size(&bytes, &desc.path);
+            return Ok(Shader { bytes, dependencies, pass_constants });
         }
 
         let started = std::time::Instant::now();
@@ -195,7 +208,58 @@ impl Compiler {
         {
             warn!("could not write shader cache file {}: {error}", path.display());
         }
-        Ok(Shader { bytes, dependencies })
+        let pass_constants = self.pass_constants_size(&bytes, &desc.path);
+        Ok(Shader { bytes, dependencies, pass_constants })
+    }
+
+    /// Reads from a compiled shader's reflection how many bytes its pass
+    /// constants (`cbuffer ... : register(b2)`) take; see
+    /// [`Shader::pass_constants`].
+    fn pass_constants_size(&self, bytes: &[u8], path: &str) -> u32 {
+        let buffer =
+            DxcBuffer { Ptr: bytes.as_ptr().cast::<c_void>(), Size: bytes.len(), Encoding: 0 };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `buffer` points at `bytes`, which outlives the call; the
+        // reflection object copies what it needs. On success `raw` holds a
+        // new reference to an `ID3D12ShaderReflection`, which `from_raw`
+        // takes over.
+        let created =
+            unsafe { self.utils.CreateReflection(&buffer, &ID3D12ShaderReflection::IID, &mut raw) };
+        let reflection = match created {
+            // SAFETY: as above.
+            Ok(()) if !raw.is_null() => unsafe { ID3D12ShaderReflection::from_raw(raw) },
+            Ok(()) => return 0,
+            Err(error) => {
+                warn!(shader = %path, "no reflection, pass constants unchecked: {error}");
+                return 0;
+            }
+        };
+        let mut desc = D3D12_SHADER_DESC::default();
+        // SAFETY: `desc` is a valid out-parameter.
+        if unsafe { reflection.GetDesc(&mut desc) }.is_err() {
+            return 0;
+        }
+        for index in 0..desc.BoundResources {
+            let mut binding = D3D12_SHADER_INPUT_BIND_DESC::default();
+            // SAFETY: `index` is below the reported resource count.
+            if unsafe { reflection.GetResourceBindingDesc(index, &mut binding) }.is_err() {
+                continue;
+            }
+            if binding.Type != D3D_SIT_CBUFFER || binding.BindPoint != 2 || binding.Space != 0 {
+                continue;
+            }
+            // SAFETY: the name comes from the same reflection object.
+            let Some(constants) = (unsafe { reflection.GetConstantBufferByName(binding.Name) })
+            else {
+                return 0;
+            };
+            let mut buffer_desc = D3D12_SHADER_BUFFER_DESC::default();
+            // SAFETY: `buffer_desc` is a valid out-parameter.
+            if unsafe { constants.GetDesc(&mut buffer_desc) }.is_ok() {
+                return buffer_desc.Size;
+            }
+        }
+        0
     }
 
     fn run_dxc(&self, desc: &ShaderDesc, source_path: &Path) -> Result<Vec<u8>> {
@@ -348,6 +412,35 @@ mod tests {
         let source = "#include \"core/a.hlsl\"\n  #  include \"b.hlsl\" // why\n\
                       //#include \"no.hlsl\"\nfloat x;\n#include <system>\n";
         assert_eq!(includes(source).collect::<Vec<_>>(), ["core/a.hlsl", "b.hlsl"]);
+    }
+
+    #[test]
+    fn reflection_reports_the_pass_constants_size() {
+        let dir = std::env::temp_dir().join(format!("tarn_reflect_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Five uints and a float4: 5 * 4 = 20 bytes, padded to 32, then 16.
+        fs::write(
+            dir.join("pass.hlsl"),
+            "cbuffer Pass : register(b2) { uint a, b, c, d, e; float4 f; };
+             cbuffer Other : register(b1) { float4 g[4]; };
+             RWStructuredBuffer<float4> output : register(u0);
+             [numthreads(1, 1, 1)] void main() { output[0] = f * a * e + g[3]; }
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("none.hlsl"),
+            "RWStructuredBuffer<uint> output : register(u0);
+             [numthreads(1, 1, 1)] void main() { output[0] = 1; }
+",
+        )
+        .unwrap();
+        let compiler = Compiler::new(&dir, None).expect("dxcompiler.dll is staged for tests");
+        let pass = compiler.compile(&ShaderDesc::compute("pass.hlsl")).unwrap();
+        assert_eq!(pass.pass_constants, 48);
+        let none = compiler.compile(&ShaderDesc::compute("none.hlsl")).unwrap();
+        assert_eq!(none.pass_constants, 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

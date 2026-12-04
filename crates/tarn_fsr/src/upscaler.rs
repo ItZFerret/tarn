@@ -102,7 +102,7 @@ pub struct UpscaleFrame {
 }
 
 /// Receives messages from the FSR runtime and forwards them to the log.
-unsafe extern "C" fn log_message(kind: u32, message: *const u16) {
+pub(crate) unsafe extern "C" fn log_message(kind: u32, message: *const u16) {
     if message.is_null() {
         return;
     }

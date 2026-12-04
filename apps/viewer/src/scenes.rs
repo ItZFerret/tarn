@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use tarn::asset::{TextureCache, TextureOptions};
 use tarn::prelude::*;
 use tarn::props::{self, Prop};
 use tarn::terrain::{ScatterRule, Terrain, TerrainDesc};
@@ -19,6 +20,8 @@ pub(crate) struct Scene {
     /// Instances that turn over time, with their position and turn rate in
     /// radians per second.
     spinners: Vec<(InstanceId, Vec3, f32)>,
+    /// Local lights, and which of them flicker like fire.
+    lights: Vec<(Light, bool)>,
 }
 
 impl Scene {
@@ -74,6 +77,7 @@ impl Scene {
             camera: Camera::looking_at(vec3(4.5, 3.2, 7.5), vec3(0.0, 0.8, 1.0)),
             tour: None,
             spinners: vec![(cube, cube_position, 0.6)],
+            lights: Vec::new(),
         })
     }
 
@@ -82,21 +86,29 @@ impl Scene {
     ///
     /// Needs the Poly Haven assets in `asset_dir/polyhaven` (`cargo xtask
     /// assets` downloads them). The terrain is generated on the first run
-    /// and cached in `asset_dir/cache`.
+    /// and cached in `asset_dir/cache`. With `compress`, material textures
+    /// are block-compressed and cached in `asset_dir/cache/textures`.
     pub(crate) fn island(
         device: &mut Device,
         renderer: &mut Renderer,
         asset_dir: &Path,
+        compress: bool,
     ) -> Result<Self> {
         let terrain = world::cached_terrain(&TerrainDesc::default(), &asset_dir.join("cache"))?;
-        let layers = world::standard_ground(device, renderer, &asset_dir.join("polyhaven"))?;
+        let textures = TextureOptions {
+            compress,
+            cache: Some(TextureCache::new(asset_dir.join("cache").join("textures"))),
+        };
+        let polyhaven = asset_dir.join("polyhaven");
+        let layers = world::standard_ground_with(device, renderer, &polyhaven, &textures)?;
         let mut landscape = world::landscape_from_terrain(&terrain, layers);
         // Trees are drawn out to about this far; beyond it the ground takes
         // on the color of the forest.
         landscape.canopy_distance = 1300.0;
         renderer.set_landscape(device, &landscape)?;
-        populate_island(device, renderer, &terrain, &asset_dir.join("polyhaven"))?;
-        info!("island ready");
+        populate_island(device, renderer, &terrain, &polyhaven, &textures)?;
+        let lights = island_lights(device, renderer, &terrain)?;
+        info!(lights = lights.len(), "island ready");
 
         // Start on the hills above the lake, looking down the valley to the sea.
         let lake = terrain.lakes.first().map_or(Vec2::ZERO, |lake| lake.center);
@@ -107,21 +119,50 @@ impl Scene {
             camera: Camera::looking_at(position, target),
             tour: Some(island_tour(&terrain)),
             spinners: Vec::new(),
+            lights,
         })
     }
 
     /// Advances the scene's animation to `time` seconds.
-    pub(crate) fn update(&mut self, renderer: &mut Renderer, time: f32) {
+    pub(crate) fn update(
+        &mut self,
+        device: &mut Device,
+        renderer: &mut Renderer,
+        time: f32,
+    ) -> Result<()> {
         for &(instance, position, rate) in &self.spinners {
             let rotation =
                 Quat::from_rotation_y(time * rate) * Quat::from_rotation_x(time * rate * 0.7);
             renderer.set_transform(instance, Mat4::from_rotation_translation(rotation, position));
         }
+        if self.lights.iter().any(|&(_, flickers)| flickers) {
+            let lights: Vec<Light> = self
+                .lights
+                .iter()
+                .enumerate()
+                .map(|(index, &(light, flickers))| {
+                    if !flickers {
+                        return light;
+                    }
+                    // Fire: a few unrelated wobbles, never quite repeating.
+                    let t = time + index as f32 * 1.7;
+                    let wobble =
+                        (t * 7.3).sin() * 0.08 + (t * 13.1).sin() * 0.06 + (t * 2.9).sin() * 0.1;
+                    let mut flame = light;
+                    flame.intensity *= 1.0 + wobble;
+                    flame.position.y += wobble * 0.15;
+                    flame
+                })
+                .collect();
+            renderer.set_lights(device, &lights)?;
+        }
+        Ok(())
     }
 }
 
 /// The guided flight around the island: in from the sea at sunrise, up the
-/// river to the lake, through the forest, over the mountains and back out.
+/// river to the lake, through the forest, over the mountains, back out to
+/// sea at sunset and through the night.
 fn island_tour(terrain: &Terrain) -> Tour {
     // The surface under a point: land, lake, river or sea.
     let surface = |x: f32, z: f32| {
@@ -151,61 +192,66 @@ fn island_tour(terrain: &Terrain) -> Tour {
         let outside = ((vec2(x, z).distance(glade) - 70.0) / 110.0).clamp(0.0, 1.0);
         surface(x, z) + 17.0 * world::forest_density(terrain, x, z) * outside
     };
-    let stop = |position, target, sun_elevation, seconds| Stop {
-        position,
-        target,
-        sun_elevation,
-        seconds,
-    };
+    // The highest summit, found on a coarse grid.
+    let half = terrain.desc.world_size * 0.45;
+    let peak = (0..96 * 96)
+        .map(|index| vec2((index % 96) as f32, (index / 96) as f32) / 95.0 * 2.0 * half - half)
+        .max_by(|a, b| terrain.height(a.x, a.y).total_cmp(&terrain.height(b.x, b.y)))
+        .unwrap_or(vec2(1250.0, -1050.0));
+    // From the summit toward the lake, and across that.
+    let downhill = (lake - peak).normalize_or(Vec2::X);
+    let across = vec2(-downhill.y, downhill.x);
+    let summit = vec3(peak.x, terrain.height(peak.x, peak.y), peak.y);
+    let at = |xz: Vec2, y: f32| vec3(xz.x, y, xz.y);
+    let stop = |position, target, hour, seconds| Stop { position, target, hour, seconds };
     let stops = vec![
-        // Out at sea, the island on the horizon.
-        stop(vec3(-1700.0, 6.0, 2100.0), vec3(0.0, 250.0, 0.0), 9.0, 11.0),
+        // Out at sea at sunrise, the island on the horizon.
+        stop(vec3(-1700.0, 6.0, 2100.0), vec3(0.0, 250.0, 0.0), 5.4, 11.0),
         // Into the bay.
-        stop(
-            above(mouth.x - 230.0, mouth.y + 210.0, 12.0),
-            above(mouth.x, mouth.y, 0.0),
-            15.0,
-            9.0,
-        ),
+        stop(above(mouth.x - 230.0, mouth.y + 210.0, 12.0), above(mouth.x, mouth.y, 0.0), 5.9, 9.0),
         // Low over the river mouth, then up the river toward the lake.
         stop(
             above(upstream(0.04).x, upstream(0.04).y, 8.0),
             above(upstream(0.3).x, upstream(0.3).y, 2.0),
-            20.0,
+            6.4,
             8.0,
         ),
         stop(
             above(upstream(0.35).x, upstream(0.35).y, 9.0),
             above(upstream(0.62).x, upstream(0.62).y, 2.0),
-            25.0,
+            6.9,
             8.0,
         ),
         stop(
             above(upstream(0.7).x, upstream(0.7).y, 10.0),
             above(upstream(1.0).x, upstream(1.0).y, 2.0),
-            29.0,
+            7.3,
             8.0,
         ),
         // Out over the lake, the mountains ahead.
-        stop(
-            above(lake.x - 150.0, lake.y + 90.0, 10.0),
-            vec3(lake.x + 830.0, 520.0, lake.y - 630.0),
-            33.0,
-            10.0,
-        ),
+        stop(above(lake.x - 150.0, lake.y + 90.0, 10.0), summit, 7.8, 10.0),
         // Down among the trees.
-        stop(above(glade.x, glade.y, 4.0), above(290.0, -720.0, 3.5), 38.0, 9.0),
-        // Up over the forest.
-        stop(vec3(100.0, 190.0, -500.0), vec3(300.0, 100.0, -700.0), 42.0, 10.0),
-        // High among the peaks, the whole valley below.
-        stop(above(1250.0, -1050.0, 240.0), above(lake.x, lake.y, 0.0), 40.0, 12.0),
+        stop(above(glade.x, glade.y, 4.0), above(290.0, -720.0, 3.5), 8.6, 9.0),
+        // Up over the forest toward the mountains.
+        stop(above(100.0, -500.0, 70.0), summit - vec3(0.0, 250.0, 0.0), 9.6, 10.0),
+        // Along the summit ridge, rock and snow close by.
+        stop(at(peak + downhill * 420.0 + across * 260.0, summit.y + 60.0), summit, 12.5, 11.0),
+        // High above the valley, all of it below.
+        stop(
+            at(peak + downhill * 200.0 - across * 300.0, summit.y + 140.0),
+            above(lake.x, lake.y, 0.0),
+            15.5,
+            12.0,
+        ),
         // Back down the valley toward the sea as the day ends.
         stop(
             above(lake.x - 250.0, lake.y + 330.0, 260.0),
             above(mouth.x, mouth.y, 0.0),
-            24.0,
-            11.0,
+            19.4,
+            12.0,
         ),
+        // Out to sea under the stars, and on through the night to dawn.
+        stop(vec3(-1100.0, 70.0, 1500.0), vec3(-1900.0, 160.0, 2500.0), 22.8, 12.0),
     ];
     Tour::new(stops, treetops, 5.0)
 }
@@ -223,11 +269,12 @@ fn load_props(
     models: &mut std::collections::HashMap<&str, tarn::asset::Model>,
     name: &str,
     detail: &props::Detail<'_>,
+    textures: &TextureOptions,
 ) -> Result<Vec<Prop>> {
     let model = models
         .remove(name)
         .ok_or_else(|| Error::Asset(format!("the model `{name}` was not loaded")))?;
-    props::upload(device, renderer, &model, detail)
+    props::upload_with(device, renderer, &model, detail, textures)
 }
 
 /// Covers the island with forest, rocks and undergrowth.
@@ -236,6 +283,7 @@ fn populate_island(
     renderer: &mut Renderer,
     terrain: &Terrain,
     polyhaven: &Path,
+    textures: &TextureOptions,
 ) -> Result<()> {
     const MODELS: [&str; 6] = [
         "fir_sapling_medium",
@@ -254,7 +302,8 @@ fn populate_island(
     }
 
     // --- Forest ---
-    let firs = load_props(device, renderer, &mut models, "fir_sapling_medium", &props::TREES)?;
+    let firs =
+        load_props(device, renderer, &mut models, "fir_sapling_medium", &props::TREES, textures)?;
     let rule = ScatterRule {
         min_altitude: 3.0,
         max_altitude: world::TREE_LINE,
@@ -285,7 +334,7 @@ fn populate_island(
     // --- Rocks ---
     let mut rocks = Vec::new();
     for name in ["rock_moss_set_01", "rock_moss_set_02", "boulder_01", "namaqualand_boulder_03"] {
-        rocks.extend(load_props(device, renderer, &mut models, name, &props::ROCKS)?);
+        rocks.extend(load_props(device, renderer, &mut models, name, &props::ROCKS, textures)?);
     }
     let mut placed_rocks = 0;
     let mut place_rocks =
@@ -363,7 +412,7 @@ fn populate_island(
     );
 
     // --- Undergrowth ---
-    let ferns = load_props(device, renderer, &mut models, "fern_02", &props::PLANTS)?;
+    let ferns = load_props(device, renderer, &mut models, "fern_02", &props::PLANTS, textures)?;
     let rule = ScatterRule {
         min_altitude: 3.0,
         max_altitude: world::TREE_LINE,
@@ -395,4 +444,94 @@ fn populate_island(
     }
     info!(trees, rocks = placed_rocks, ferns = placed_ferns, "island populated");
     Ok(())
+}
+
+/// Lanterns on posts around the lake shore and a campfire in the glade,
+/// for the night. Returns the lights, marking the fire's as flickering, and
+/// hands them to the renderer.
+fn island_lights(
+    device: &mut Device,
+    renderer: &mut Renderer,
+    terrain: &Terrain,
+) -> Result<Vec<(Light, bool)>> {
+    // A lantern's flame shows as a small glowing ball; the light's own ball
+    // is a little larger so that the glass does not shadow it.
+    const LANTERN_RADIUS: f32 = 0.1;
+    const LANTERN_COLOR: Vec3 = vec3(1.0, 0.62, 0.28);
+    const LANTERN_CANDELA: f32 = 60.0;
+    const FIRE_RADIUS: f32 = 0.3;
+    const FIRE_COLOR: Vec3 = vec3(1.0, 0.45, 0.14);
+    const FIRE_CANDELA: f32 = 450.0;
+
+    // The emitted radiance that makes a ball of radius `r` shine with
+    // `candela` toward the viewer: intensity over its silhouette's area.
+    let glow = |color: Vec3, candela: f32, r: f32| {
+        (color * candela / (std::f32::consts::PI * r * r)).to_array()
+    };
+    let flame = renderer.add_mesh(device, &MeshData::sphere(LANTERN_RADIUS, 12))?;
+    let flame_material = renderer.add_material(Material {
+        base_color: [1.0, 0.8, 0.5, 1.0],
+        emissive: glow(LANTERN_COLOR, LANTERN_CANDELA, LANTERN_RADIUS),
+        ..Material::default()
+    });
+    let post = renderer.add_mesh(device, &MeshData::cuboid(vec3(0.05, 0.75, 0.05)))?;
+    let wood = renderer.add_material(Material {
+        base_color: [0.12, 0.08, 0.05, 1.0],
+        roughness: 0.8,
+        ..Material::default()
+    });
+
+    let mut lights = Vec::new();
+    // Around the lake: walk out from its middle until the ground rises out
+    // of the water, and stand a lantern a couple of meters up the bank.
+    if let Some(lake) = terrain.lakes.first() {
+        for step in 0..8 {
+            let angle = step as f32 / 8.0 * std::f32::consts::TAU + 0.3;
+            let direction = vec2(angle.cos(), angle.sin());
+            let Some(shore) = (1..400)
+                .map(|meters| lake.center + direction * meters as f32)
+                .find(|xz| terrain.height(xz.x, xz.y) > lake.surface + 0.4)
+            else {
+                continue;
+            };
+            let at = shore + direction * 2.0;
+            let ground = terrain.height(at.x, at.y);
+            renderer.add_instance(
+                post,
+                wood,
+                Mat4::from_translation(vec3(at.x, ground + 0.75, at.y)),
+            );
+            let position = vec3(at.x, ground + 1.62, at.y);
+            renderer.add_instance(flame, flame_material, Mat4::from_translation(position));
+            let light =
+                Light::point(position, LANTERN_COLOR, LANTERN_CANDELA, LANTERN_RADIUS * 1.2);
+            lights.push((light, false));
+        }
+    }
+
+    // The campfire in the glade the tour flies through.
+    let glade = vec2(250.0, -670.0);
+    let ground = terrain.height(glade.x, glade.y);
+    let embers = renderer.add_mesh(device, &MeshData::sphere(FIRE_RADIUS, 16))?;
+    let embers_material = renderer.add_material(Material {
+        base_color: [1.0, 0.5, 0.2, 1.0],
+        emissive: glow(FIRE_COLOR, FIRE_CANDELA, FIRE_RADIUS),
+        ..Material::default()
+    });
+    let fire = vec3(glade.x, ground + 0.15, glade.y);
+    renderer.add_instance(
+        embers,
+        embers_material,
+        Mat4::from_scale_rotation_translation(vec3(1.0, 0.5, 1.0), Quat::IDENTITY, fire),
+    );
+    let light =
+        Light::point(fire + vec3(0.0, 0.35, 0.0), FIRE_COLOR, FIRE_CANDELA, FIRE_RADIUS * 1.3);
+    lights.push((light, true));
+
+    let plain: Vec<Light> = lights.iter().map(|&(light, _)| light).collect();
+    for light in &plain {
+        tracing::debug!(position = ?light.position, "light");
+    }
+    renderer.set_lights(device, &plain)?;
+    Ok(lights)
 }

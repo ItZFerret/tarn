@@ -60,6 +60,37 @@ uint pcg(uint v)
     return (word >> 22u) ^ word;
 }
 
+// Random numbers in [0, 1) from integer coordinates.
+float hash_to_float(uint h) { return (h >> 8) * (1.0 / 16777216.0); }
+uint hash3(int3 p) { return pcg(asuint(p.x) + pcg(asuint(p.y) + pcg(asuint(p.z)))); }
+uint hash2(int2 p) { return pcg(asuint(p.x) + pcg(asuint(p.y))); }
+
+// Smooth value noise in [0, 1].
+float value_noise(float2 p)
+{
+    int2 cell = int2(floor(p));
+    float2 f = p - floor(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash_to_float(hash2(cell));
+    float b = hash_to_float(hash2(cell + int2(1, 0)));
+    float c = hash_to_float(hash2(cell + int2(0, 1)));
+    float d = hash_to_float(hash2(cell + int2(1, 1)));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float value_fbm(float2 p, int octaves)
+{
+    float sum = 0.0;
+    float amplitude = 0.5;
+    for (int i = 0; i < octaves; i++)
+    {
+        sum += value_noise(p) * amplitude;
+        p = p * 2.03 + 17.1;
+        amplitude *= 0.5;
+    }
+    return sum / (1.0 - 2.0 * amplitude);
+}
+
 // A random-number stream seeded per pixel and per frame.
 struct Rng
 {

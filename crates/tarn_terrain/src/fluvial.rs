@@ -32,6 +32,7 @@ use crate::desc::SEA_LEVEL;
 use crate::erosion::thermal;
 use crate::flow::{dispersed_area, route};
 use crate::grid::Grid;
+use rayon::prelude::*;
 
 /// Exponent on catchment area in the stream-power law.
 const AREA_EXPONENT: f32 = 0.5;
@@ -100,7 +101,35 @@ pub(crate) fn erode(
         }
         widen_valleys(heights, grid, &flow.order, &areas);
         thermal(heights, grid, talus, 2, None);
+        creep(heights, grid, talus);
     }
+}
+
+/// Soil creep: on soil-covered ground, frost, roots and burrowing animals
+/// slowly move soil from convex ground (hilltops) into concave ground
+/// (hollows). Mathematically this is diffusion of height. It rounds the
+/// crests of lowland hills and leaves bedrock mountains sharp, which is the
+/// main visible difference between the two.
+fn creep(heights: &mut [f32], grid: Grid, talus: &[f32]) {
+    /// Diffusion per pass on fully soft ground, as a share of the
+    /// difference to the neighbors' average. At most 0.25 to stay stable.
+    const RATE: f32 = 0.08;
+    let n = grid.n;
+    let current = heights.to_vec();
+    heights.par_chunks_mut(n).enumerate().for_each(|(iz, row)| {
+        if iz == 0 || iz == n - 1 {
+            return;
+        }
+        for (ix, height) in row.iter_mut().enumerate().take(n - 1).skip(1) {
+            let i = iz * n + ix;
+            if current[i] <= SEA_LEVEL {
+                continue;
+            }
+            let soft = crate::grid::smoothstep(0.95, 0.62, talus[i]);
+            let around = 0.25 * (current[i - 1] + current[i + 1] + current[i - n] + current[i + n]);
+            *height += (around - current[i]) * RATE * soft;
+        }
+    });
 }
 
 /// Lateral erosion: big rivers swing from side to side over time and plane

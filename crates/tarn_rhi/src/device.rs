@@ -126,6 +126,10 @@ pub struct Buffer {
 /// [`Handle<Pipeline>`].
 pub struct Pipeline {
     pub(crate) state: ID3D12PipelineState,
+    pub(crate) name: String,
+    /// Bytes of pass constants (`b2`) its shaders read; 0 if unknown or
+    /// none. See [`Device::expect_pass_constants`].
+    pub(crate) pass_constants: u32,
 }
 
 /// The graphics device.
@@ -164,6 +168,12 @@ pub struct Device {
     pub(crate) timers: Timers,
     pub(crate) frame_constants: u64,
     pub(crate) pass_constants: u64,
+    /// Size in bytes of the pass constants last set.
+    pub(crate) pass_constants_len: u32,
+    /// The pipeline the next draw or dispatch uses.
+    pub(crate) bound_pipeline: Option<Handle<Pipeline>>,
+    /// Pipelines already reported for being given too few pass constants.
+    pub(crate) reported_pipelines: std::collections::HashSet<Handle<Pipeline>>,
     caps: Caps,
 }
 
@@ -272,6 +282,9 @@ impl Device {
             timers,
             frame_constants: 0,
             pass_constants: 0,
+            pass_constants_len: 0,
+            bound_pipeline: None,
+            reported_pipelines: std::collections::HashSet::new(),
             caps,
         };
         this.restore_state();
@@ -399,6 +412,7 @@ impl Device {
         slot.cursor = 0;
         self.frame_constants = 0;
         self.pass_constants = 0;
+        self.pass_constants_len = 0;
     }
 
     fn release_garbage(&mut self, slot: usize) {

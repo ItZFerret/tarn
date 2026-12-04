@@ -18,17 +18,17 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use tarn_asset::{CacheKey, TextureKind, TextureOptions};
 use tarn_core::math::*;
 use tarn_core::{Error, Result};
 use tarn_render::Renderer;
 use tarn_rhi::Device;
 use tarn_scene::*;
 use tarn_terrain::{Terrain, TerrainDesc};
-use tracing::info;
+use tracing::{info, warn};
 
-/// Altitude in meters above which [`landscape_from_terrain`] puts snow.
-pub const SNOW_LINE: f32 = 900.0;
 /// Altitude in meters above which [`landscape_from_terrain`] stops growing
 /// forest and thins grass out into stones.
 pub const TREE_LINE: f32 = 520.0;
@@ -55,15 +55,17 @@ pub fn cached_terrain(desc: &TerrainDesc, cache_dir: &Path) -> Result<Terrain> {
 
 /// Loads one Poly Haven ground texture set from `dir/<name>/` and uploads it.
 /// The displacement map goes into the alpha channel of the color texture.
-/// `tile_size` is how many meters of ground one copy covers.
+/// `tile_size` is how many meters of ground one copy covers. `textures` says
+/// whether the textures are block-compressed and where they are cached.
 pub fn ground_textures(
     device: &mut Device,
     renderer: &mut Renderer,
     dir: &Path,
     name: &str,
     tile_size: f32,
+    textures: &TextureOptions,
 ) -> Result<GroundTextures> {
-    let images = decode_ground(dir, name)?;
+    let images = decode_ground(dir, name, textures)?;
     upload_ground(device, renderer, images, tile_size)
 }
 
@@ -71,20 +73,82 @@ pub fn ground_textures(
 /// occlusion-roughness-metallic images of one ground texture set.
 type GroundImages = [ImageData; 3];
 
-fn decode_ground(dir: &Path, name: &str) -> Result<GroundImages> {
+/// What each of [`GroundImages`] holds.
+const GROUND_KINDS_OF_IMAGE: [TextureKind; 3] =
+    [TextureKind::Color, TextureKind::Normal, TextureKind::Data];
+
+fn decode_ground(dir: &Path, name: &str, textures: &TextureOptions) -> Result<GroundImages> {
     let file = |kind: &str| -> PathBuf { dir.join(name).join(format!("{name}_{kind}_2k.jpg")) };
-    let mut albedo = tarn_asset::load_image(&file("diff"), true)?;
-    let height = tarn_asset::load_image(&file("disp"), false)?;
+    let [diffuse_file, height_file, normal_file, arm_file] =
+        ["diff", "disp", "nor_gl", "arm"].map(file);
+
+    // A cached set is found by its source files' names, sizes and dates,
+    // without decoding anything.
+    let cache = textures.cache.as_ref().filter(|_| textures.compress);
+    let keys = match cache {
+        Some(_) => Some([
+            CacheKey::new(TextureKind::Color)
+                .with_text("ground: color, displacement in alpha")
+                .with_file(&diffuse_file)?
+                .with_file(&height_file)?,
+            CacheKey::new(TextureKind::Normal)
+                .with_text("ground: normal")
+                .with_file(&normal_file)?,
+            CacheKey::new(TextureKind::Data)
+                .with_text("ground: occlusion, roughness, metallic")
+                .with_file(&arm_file)?,
+        ]),
+        None => None,
+    };
+    if let (Some(cache), Some(keys)) = (cache, &keys)
+        && let [Some(albedo), Some(normal), Some(arm)] = keys.each_ref().map(|key| cache.load(key))
+    {
+        return Ok([albedo, normal, arm]);
+    }
+
+    let mut albedo = tarn_asset::load_image(&diffuse_file, true)?;
+    let height = tarn_asset::load_image(&height_file, false)?;
     tarn_asset::apply_alpha(&mut albedo, &height)?;
-    let mut normal = tarn_asset::load_image(&file("nor_gl"), false)?;
-    let mut arm = tarn_asset::load_image(&file("arm"), false)?;
-    // Building mip chains is the slow part; doing it here keeps it on the
-    // loading threads.
-    albedo.generate_mips();
-    normal.generate_mips();
-    arm.generate_mips();
-    Ok([albedo, normal, arm])
+    let normal = tarn_asset::load_image(&normal_file, false)?;
+    let arm = tarn_asset::load_image(&arm_file, false)?;
+    let mut images = [albedo, normal, arm];
+    for (index, image) in images.iter_mut().enumerate() {
+        // Building mip chains (and compressing) is the slow part; doing it
+        // here keeps it on the loading threads.
+        let compressed = textures
+            .compress
+            .then(|| tarn_asset::block_compress(image, GROUND_KINDS_OF_IMAGE[index]))
+            .flatten();
+        match compressed {
+            Some(compressed) => {
+                if let (Some(cache), Some(keys)) = (cache, &keys)
+                    && let Err(error) = cache.store(&keys[index], &compressed)
+                {
+                    warn!(%error, "cannot cache a compressed ground texture");
+                }
+                *image = compressed;
+            }
+            None => image.generate_mips(),
+        }
+    }
+    Ok(images)
 }
+
+/// The GPU memory a texture with all its mip levels takes, and what it
+/// would take as 8-bit RGBA, in bytes.
+pub(crate) fn texture_memory(image: &ImageData) -> (usize, usize) {
+    let stored = image.mips.iter().map(Vec::len).sum();
+    let rgba8 = (0..image.mips.len() as u32)
+        .map(|level| {
+            let (width, height) = ((image.width >> level).max(1), (image.height >> level).max(1));
+            width as usize * height as usize * 4
+        })
+        .sum();
+    (stored, rgba8)
+}
+
+/// Bytes in a mebibyte, for log messages.
+pub(crate) const MIB: f64 = 1024.0 * 1024.0;
 
 fn upload_ground(
     device: &mut Device,
@@ -125,17 +189,54 @@ const GROUND_SETS: [(&str, f32); 13] = [
 /// folder of Poly Haven assets (`cargo xtask assets` downloads them), and
 /// returns one layer per [`Ground`] kind.
 ///
+/// The textures stay 8-bit RGBA; [`standard_ground_with`] can compress them.
 /// The files are decoded on several threads; expect a few seconds.
 pub fn standard_ground(
     device: &mut Device,
     renderer: &mut Renderer,
     dir: &Path,
 ) -> Result<[GroundLayer; GROUND_KINDS]> {
-    info!(dir = %dir.display(), "loading ground textures");
+    standard_ground_with(device, renderer, dir, &TextureOptions::uncompressed())
+}
+
+/// [`standard_ground`], with `textures` saying whether the textures are
+/// block-compressed and where compressed textures are cached.
+///
+/// Compressed, the ground takes a quarter of the memory. Compressing takes
+/// several seconds on the first run; with a cache, later runs read the
+/// compressed textures instead of decoding the source files, which is
+/// faster than loading uncompressed.
+///
+/// ```no_run
+/// use tarn::asset::TextureOptions;
+/// use tarn::prelude::*;
+/// use tarn::world;
+///
+/// # fn main() -> tarn::Result<()> {
+/// # let (mut device, mut renderer): (Device, Renderer) = unimplemented!();
+/// let textures = TextureOptions::cached("assets/cache/textures");
+/// let layers = world::standard_ground_with(
+///     &mut device,
+///     &mut renderer,
+///     "assets/polyhaven".as_ref(),
+///     &textures,
+/// )?;
+/// # let _ = layers;
+/// # Ok(())
+/// # }
+/// ```
+pub fn standard_ground_with(
+    device: &mut Device,
+    renderer: &mut Renderer,
+    dir: &Path,
+    textures: &TextureOptions,
+) -> Result<[GroundLayer; GROUND_KINDS]> {
+    info!(dir = %dir.display(), compress = textures.compress, "loading ground textures");
+    let started = Instant::now();
     let decoded: Vec<Result<GroundImages>> = std::thread::scope(|scope| {
         let workers: Vec<_> = GROUND_SETS
             .iter()
-            .map(|(name, _)| scope.spawn(move || decode_ground(dir, name)))
+            .map(|(name, _)| scope.spawn(move || decode_ground(dir, name, textures)))
             .collect();
         workers
             .into_iter()
@@ -146,10 +247,23 @@ pub fn standard_ground(
             })
             .collect()
     });
+    let decode_seconds = started.elapsed().as_secs_f32();
     let mut sets = Vec::with_capacity(GROUND_SETS.len());
+    let (mut memory, mut rgba8_memory) = (0, 0);
     for (images, (_, tile_size)) in decoded.into_iter().zip(GROUND_SETS) {
-        sets.push(upload_ground(device, renderer, images?, tile_size)?);
+        let images = images?;
+        for (stored, rgba8) in images.iter().map(texture_memory) {
+            (memory, rgba8_memory) = (memory + stored, rgba8_memory + rgba8);
+        }
+        sets.push(upload_ground(device, renderer, images, tile_size)?);
     }
+    info!(
+        decode_seconds,
+        total_seconds = started.elapsed().as_secs_f32(),
+        mib = (memory as f64 / MIB).round(),
+        rgba8_mib = (rgba8_memory as f64 / MIB).round(),
+        "ground textures ready"
+    );
     let set = |name: &str| {
         let index = GROUND_SETS.iter().position(|(set, _)| *set == name).expect("a listed set");
         sets[index]
@@ -172,8 +286,12 @@ pub fn standard_ground(
         // Needle litter in the shade of the trees, with moss in it.
         tint: [0.5, 0.66, 0.36],
     };
-    layers[Ground::Cliff as usize] =
-        GroundLayer { near: set("rock_face_03"), far: set("aerial_rocks_02"), tint: plain };
+    // Cooled a little: the scans are warm, sunlit granite.
+    layers[Ground::Cliff as usize] = GroundLayer {
+        near: set("rock_face_03"),
+        far: set("aerial_rocks_02"),
+        tint: [0.9, 0.95, 1.0],
+    };
     layers[Ground::Scree as usize] =
         GroundLayer { near: set("gray_rocks"), far: set("rocky_terrain_02"), tint: plain };
     layers[Ground::Sand as usize] =
@@ -295,7 +413,6 @@ pub fn landscape_from_terrain(terrain: &Terrain, layers: [GroundLayer; GROUND_KI
         heights: terrain.heights.clone(),
         masks,
         layers,
-        snow_line: SNOW_LINE,
         tree_line: TREE_LINE,
         canopy_distance: 0.0,
         water: has_water.then(|| InlandWater {

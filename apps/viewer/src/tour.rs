@@ -1,5 +1,5 @@
 //! A guided flight around a scene: the camera glides through a list of
-//! viewpoints, in a loop, while the sun moves across the sky.
+//! viewpoints, in a loop, while the day goes by.
 
 use tarn::prelude::*;
 
@@ -10,8 +10,10 @@ pub(crate) struct Stop {
     pub(crate) position: Vec3,
     /// What it looks at.
     pub(crate) target: Vec3,
-    /// Angle of the sun above the horizon when the camera is here, in degrees.
-    pub(crate) sun_elevation: f32,
+    /// Time of day when the camera is here, in hours. The clock only runs
+    /// forward: a stop at an earlier hour than the one before is on the next
+    /// day.
+    pub(crate) hour: f32,
     /// Seconds the flight from here to the next stop takes.
     pub(crate) seconds: f32,
 }
@@ -76,7 +78,7 @@ impl Tour {
         self.stops.iter().map(|stop| stop.seconds.max(0.01)).sum()
     }
 
-    /// Position, target and sun elevation on the smooth path through the
+    /// Position, target and hour of the day on the smooth path through the
     /// stops at `time`, before the path is raised to clear the ground.
     fn path(&self, time: f32) -> (Vec3, Vec3, f32) {
         let count = self.stops.len();
@@ -92,22 +94,22 @@ impl Tour {
         (
             spline(a.position, b.position, c.position, d.position, t),
             spline(a.target, b.target, c.target, d.target, t),
-            // Ease the sun between stops so that it never jerks.
-            b.sun_elevation + (c.sun_elevation - b.sun_elevation) * (t * t * (3.0 - 2.0 * t)),
+            // Ease the clock between stops so that the light never jerks.
+            (b.hour + (c.hour - b.hour).rem_euclid(24.0) * (t * t * (3.0 - 2.0 * t)))
+                .rem_euclid(24.0),
         )
     }
 
-    /// The camera at `time` seconds into the tour, and the sun's elevation
-    /// in radians.
+    /// The camera at `time` seconds into the tour, and the hour of the day.
     pub(crate) fn sample(&self, time: f32) -> (Camera, f32) {
-        let (mut position, target, sun) = self.path(time);
+        let (mut position, target, hour) = self.path(time);
         if !self.lift.is_empty() {
             let at = time.rem_euclid(self.duration()) / LIFT_STEP;
             let index = at as usize % self.lift.len();
             let next = (index + 1) % self.lift.len();
             position.y += self.lift[index] + (self.lift[next] - self.lift[index]) * at.fract();
         }
-        (Camera::looking_at(position, target), sun.to_radians())
+        (Camera::looking_at(position, target), hour)
     }
 }
 
@@ -122,7 +124,7 @@ mod tests {
             .map(|(index, &(x, z))| Stop {
                 position: vec3(x, 10.0, z),
                 target: vec3(50.0, 0.0, 50.0),
-                sun_elevation: 10.0 * index as f32,
+                hour: 6.0 + 5.0 * index as f32,
                 seconds: 2.0 + index as f32,
             })
             .collect()
@@ -134,9 +136,9 @@ mod tests {
         assert_eq!(tour.duration(), 2.0 + 3.0 + 4.0 + 5.0);
         let mut time = 0.0;
         for stop in &square() {
-            let (camera, sun) = tour.sample(time);
+            let (camera, hour) = tour.sample(time);
             assert!(camera.position.distance(stop.position) < 1e-3, "at {time}");
-            assert!((sun.to_degrees() - stop.sun_elevation).abs() < 1e-3);
+            assert!((hour - stop.hour).abs() < 1e-3);
             time += stop.seconds;
         }
         let (start, _) = tour.sample(0.0);
@@ -145,6 +147,10 @@ mod tests {
         // Between stops the camera is between them, and keeps moving.
         let (between, _) = tour.sample(1.0);
         assert!(between.position.x > 20.0 && between.position.x < 80.0);
+        // From the last stop (21:00) back to the first (06:00) the clock
+        // runs on through the night rather than back through the day.
+        let (_, night) = tour.sample(tour.duration() - 2.5);
+        assert!(!(6.0..21.0).contains(&night), "{night}");
     }
 
     #[test]

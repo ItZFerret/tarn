@@ -2,10 +2,12 @@
 //! the reference path tracer.
 
 use bytemuck::{Pod, Zeroable};
-use tarn_core::Result;
+use tarn_core::{Handle, Result};
 use tarn_rhi::*;
 
 use crate::clouds::CloudLayer;
+use crate::frame::FrameConstants;
+use crate::radiance_cache::{CacheBindings, TraceCache};
 use crate::renderer::Renderer;
 use crate::targets::{GBufferIndices, Signals};
 
@@ -27,23 +29,50 @@ fn cloud_indices(device: &Device, clouds: Option<CloudLayer>) -> [u32; 2] {
 
 impl Renderer {
     /// Traces, denoises and composites the hybrid integrator's lighting into
-    /// `targets.scene_color`.
+    /// `targets.scene_color`. `frame` is what was set as this frame's
+    /// constants; AMD FSR Ray Regeneration needs the camera from it.
     pub(crate) fn hybrid_lighting(
         &mut self,
         device: &mut Device,
         clouds: Option<CloudLayer>,
+        frame: &FrameConstants,
     ) -> Result<()> {
-        self.trace_pass(device)?;
-        let denoised = if self.settings.denoise {
-            self.denoise_passes(device)?
-        } else {
+        // Decided before tracing: switching denoisers can invalidate the
+        // history the trace pass reuses.
+        let ray_regeneration = self.use_ray_regeneration(device);
+        #[cfg(feature = "radiance-cache")]
+        let cache = self.prepare_radiance_cache(device, frame)?;
+        #[cfg(not(feature = "radiance-cache"))]
+        let cache = TraceCache::disabled();
+        self.trace_pass(device, &cache)?;
+        #[cfg(feature = "radiance-cache")]
+        if cache.enabled()
+            && let Err(error) = self.radiance_cache_passes(device, frame, &cache)
+        {
+            self.radiance_cache_failed(&error);
+        }
+        let denoised = if !self.settings.denoise {
             self.has_history = false;
             self.targets.noisy
+        } else if ray_regeneration {
+            match self.ray_regeneration_passes(device, frame) {
+                Ok(denoised) => denoised,
+                Err(error) => {
+                    self.ray_regeneration_failed(&error);
+                    self.denoise_passes(device)?
+                }
+            }
+        } else {
+            self.denoise_passes(device)?
         };
-        self.composite_pass(device, denoised, clouds)
+        let local =
+            self.local_lights.render(device, &self.pipelines, &self.targets, self.frame_index)?;
+        self.composite_pass(device, denoised, clouds, local)
     }
 
-    fn trace_pass(&mut self, device: &mut Device) -> Result<()> {
+    /// Traces this frame's noisy signals into `targets.noisy`. With `cache`
+    /// enabled, paths end early and leave queries for the radiance cache.
+    fn trace_pass(&mut self, device: &mut Device, cache: &TraceCache) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
         struct Pass {
@@ -53,7 +82,9 @@ impl Renderer {
             prev_depth: u32,
             has_history: u32,
             bounces: u32,
-            _pad: u32,
+            cache_handovers: [u32; 2],
+            _pad: [u32; 3],
+            cache: CacheBindings,
         }
         let scope = device.begin_scope("Trace");
         let targets = &self.targets;
@@ -73,7 +104,9 @@ impl Renderer {
                 crate::LightingMode::PathTraced => self.settings.path_bounces.clamp(1, 16),
                 _ => 1,
             },
-            _pad: 0,
+            cache_handovers: cache.handovers,
+            _pad: [0; 3],
+            cache: cache.bindings,
         })?;
         device.dispatch_2d(self.pipelines.get(self.trace), targets.width, targets.height, 8);
         device.end_scope(scope);
@@ -163,6 +196,7 @@ impl Renderer {
         device: &mut Device,
         lighting: Signals,
         clouds: Option<CloudLayer>,
+        local_lights: Option<Handle<Texture>>,
     ) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
@@ -172,7 +206,7 @@ impl Renderer {
             output: u32,
             debug_view: u32,
             clouds: [u32; 2],
-            _pad: u32,
+            local_lights: u32,
         }
         let scope = device.begin_scope("Composite");
         let targets = &self.targets;
@@ -185,7 +219,7 @@ impl Renderer {
             output: device.texture_uav(targets.scene_color, 0),
             debug_view: self.settings.debug_view as u32,
             clouds: cloud_indices(device, clouds),
-            _pad: 0,
+            local_lights: local_lights.map_or(u32::MAX, |texture| device.texture_srv(texture)),
         })?;
         device.dispatch_2d(self.pipelines.get(self.composite), targets.width, targets.height, 8);
         device.end_scope(scope);

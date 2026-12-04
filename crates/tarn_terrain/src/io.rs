@@ -26,8 +26,10 @@ use std::path::Path;
 
 /// First bytes of every terrain file.
 const MAGIC: &[u8; 8] = b"TARNTERR";
-/// Bumped whenever the layout above or the meaning of the data changes.
-const VERSION: u32 = 2;
+/// Bumped whenever the layout above or the meaning of the data changes, and
+/// whenever the generator changes what it produces, so that caches of
+/// terrain made by an older generator are regenerated.
+const VERSION: u32 = 4;
 /// Number of `f32` values stored per grid sample across all layers.
 const FLOATS_PER_SAMPLE: u64 = 8;
 
@@ -118,7 +120,7 @@ impl Terrain {
         write_floats(&mut out, &[desc.talus_angle, desc.river_source_width])?;
         write_floats(&mut out, &[desc.river_mouth_width])?;
         out.write_all(&desc.tributaries.to_le_bytes())?;
-        write_floats(&mut out, &[desc.lake_area])?;
+        write_floats(&mut out, &[desc.lake_area, desc.glaciation, desc.glacier_line])?;
 
         out.write_all(&(self.rivers.len() as u32).to_le_bytes())?;
         for river in &self.rivers {
@@ -175,6 +177,8 @@ impl Terrain {
             river_mouth_width: reader.f32()?,
             tributaries: reader.u32()?,
             lake_area: reader.f32()?,
+            glaciation: reader.f32()?,
+            glacier_line: reader.f32()?,
         };
         if desc != desc.sanitized() {
             return Err(invalid("description is out of range"));

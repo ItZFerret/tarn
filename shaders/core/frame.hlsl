@@ -56,12 +56,30 @@ struct FrameConstants
     float4 cloud_wind;   // xy = how far the wind has carried the clouds (m), zw unused
     float4 cloud_shadow; // xy = world xz at the shadow map's center, z = 1 / its width (m), w = average sunlight through the layer
 
-    float4 ocean;            // x = sea level (m), y = 1 if there is an ocean else 0, zw unused
+    float4 ocean;            // x = sea level (m), y = 1 if there is an ocean else 0,
+                             // z = index of a StructuredBuffer<OceanConstants> (water/ocean_common.hlsl) or -1, w unused
     float4 water_absorption; // rgb = light absorbed per meter of water (as an exponent)
     float4 water_scatter;    // rgb = fraction of incoming light deep water sends back up
 
     float4 terrain_extent; // x = half the landscape's side (m), y = world meters -> texture coordinate scale, z = cell size (m), w = 1 if there is a landscape
-    float4 terrain_params; // x = snow line (m), y = tree line (m), z = distance beyond which forest shows as canopy (m), w unused
+    float4 terrain_params; // x unused (the snow line is season.w), y = tree line (m), z = distance beyond which forest shows as canopy (m), w unused
+
+    // The sky at night, and what season and weather do to the world. The
+    // "sun" fields above hold whichever body lights the scene: the moon
+    // takes over once the sun is well below the horizon.
+    float4 moon_direction; // xyz = unit vector toward the moon, w = cos(angular radius)
+    float4 moon_radiance;  // rgb = radiance of a fully lit point of the moon's disc above the atmosphere (nits), w = phase (0 new, 0.5 full)
+    float4 celestial;      // xyz = unit vector toward the real sun (for the moon's phase), w = 1 if the moon is the key light
+    float4 night_sky;      // x = star brightness, y = sky rotation about the pole (radians), z = latitude (radians), w = lightning flash (0..1)
+    float4 season;         // x = greenness (0..1), y = autumn (0..1), z = snow cover (0..1), w = snow line (m)
+    float4 weather;        // x = rain (0..1), y = snowfall (0..1), z = surface wetness (0..1), w = puddles (0..1)
+    float4 fog;            // x = density at the base (1/m), y = base altitude (m), z = thickness (m), w unused
+    float4 wind;           // xy = wind velocity near the ground (m/s), zw unused
+
+    uint inland_water_level; // Texture2D<float>, rivers' and lakes' surface elevation (m), or INVALID_INDEX; see water/underwater.hlsl
+    uint light_buffer; // StructuredBuffer<LocalLight>, or INVALID_INDEX; see lighting/lights.hlsl
+    uint light_count;
+    uint _pad_frame;
 };
 
 ConstantBuffer<FrameConstants> g_frame : register(b1);

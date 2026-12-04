@@ -35,6 +35,9 @@ static const uint MATERIAL_ALPHA_TEST = 1;
 static const uint MATERIAL_DOUBLE_SIDED = 2;
 // The ground of a landscape: see terrain/terrain_material.hlsl.
 static const uint MATERIAL_TERRAIN = 4;
+// Foliage that follows the seasons: see apply_climate() in core/material.hlsl.
+static const uint MATERIAL_EVERGREEN = 8;
+static const uint MATERIAL_DECIDUOUS = 16;
 
 struct MaterialInfo
 {

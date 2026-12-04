@@ -76,6 +76,6 @@ pub use resource::{
     BlendMode, BufferDesc, BufferUsage, CullMode, DepthMode, GraphicsPipelineDesc, LoadOp,
     ResourceState, TextureDesc, TextureKind, TextureUsage,
 };
-pub use swapchain::{RawSwapchainParams, Swapchain};
+pub use swapchain::{DisplayInfo, RawSwapchainParams, Swapchain};
 pub use tarn_core::Handle;
 pub use timers::{GpuScope, GpuTiming};

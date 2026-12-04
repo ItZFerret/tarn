@@ -1,5 +1,11 @@
-// The last pass: adds bloom, applies the AgX tone curve and writes
+// The last pass: adds bloom, applies the tone curve and writes
 // display-encoded color to the back buffer.
+//
+// SDR (the default): the AgX curve, written as sRGB-encoded 8-bit color.
+// HDR (compiled with TONEMAP_HDR, for an HDR10 back buffer): scene light
+// up to about paper white is shown as is, at p_paper_white nits, and
+// brighter light rolls off smoothly toward the display's peak (p_peak
+// nits), written as Rec. 2020 color encoded with the PQ curve.
 #include "core/frame.hlsl"
 #include "core/fullscreen.hlsl"
 
@@ -13,6 +19,9 @@ cbuffer Pass : register(b2)
     float p_contrast;       // 1 = neutral
     float p_bloom_strength; // fraction of the blurred frame mixed in
     float p_exposure;       // what the input still has to be multiplied by
+    float p_paper_white;    // HDR: nits for an exposed value of 1 (a white page)
+    float p_peak;           // HDR: the display's brightest, in nits
+    float2 p_pad2;
 };
 
 // AgX (Troy Sobotka), minimal fit by Benjamin Wrensch.
@@ -51,15 +60,79 @@ float3 agx(float3 color)
     return saturate(mul(color, outset));
 }
 
+// In dim light the eye's rods take over from its cones: colors fade and what
+// is left shifts toward blue (the Purkinje effect). `color` is pre-exposed.
+float3 night_vision(float3 color)
+{
+    float nits = luminance(color) / g_frame.exposure;
+    float rods = 1.0 - smoothstep(-2.6, 0.3, log10(max(nits, 1e-6)));
+    float3 scotopic = luminance(color) * float3(0.72, 0.87, 1.2);
+    return lerp(color, scotopic, rods * 0.85);
+}
+
+// Scene light (exposed: middle gray is about 0.18) to light relative to
+// paper white, for an HDR display p_peak / p_paper_white times brighter
+// than paper white. Shades of color keep their hue; the brightest drift
+// toward white as they near the peak, as they would on film.
+float3 hdr_tone(float3 color)
+{
+    float headroom = max(p_peak / p_paper_white, 1.0);
+    float brightest = max3(color);
+    if (brightest <= 0.0)
+        return 0.0;
+    // Linear through the midtones; a shoulder approaching the headroom.
+    float shoulder = brightest / (1.0 + brightest / headroom);
+    float3 toned = color * (shoulder / brightest);
+    float luma = luminance(toned);
+    toned = luma + p_saturation * (toned - luma);
+    float whiten = smoothstep(0.35, 1.0, shoulder / headroom);
+    return max(lerp(toned, shoulder, whiten * 0.7), 0.0);
+}
+
+// Linear Rec. 709 to linear Rec. 2020 (BT.2087).
+float3 rec709_to_rec2020(float3 color)
+{
+    static const float3x3 m = float3x3(
+        0.627404, 0.329283, 0.043313,
+        0.069097, 0.919540, 0.011362,
+        0.016391, 0.088013, 0.895595);
+    return mul(m, color);
+}
+
+// Absolute luminance in nits to the PQ curve (SMPTE ST 2084).
+float3 pq_encode(float3 nits)
+{
+    static const float m1 = 0.1593017578125;
+    static const float m2 = 78.84375;
+    static const float c1 = 0.8359375;
+    static const float c2 = 18.8515625;
+    static const float c3 = 18.6875;
+    float3 y = pow(saturate(nits / 10000.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
 float4 ps_main(FullscreenVertex input) : SV_Target0
 {
     Texture2D<float4> scene = ResourceDescriptorHeap[p_input];
     Texture2D<float4> bloom = ResourceDescriptorHeap[p_bloom];
     float3 color = scene.SampleLevel(g_linear_clamp, input.uv, 0.0).rgb;
-    color = lerp(color, bloom.SampleLevel(g_linear_clamp, input.uv, 0.0).rgb, p_bloom_strength) * p_exposure;
-    color = p_tonemap == 1 ? agx(color) : srgb_encode(saturate(color));
-    // Break up banding in smooth gradients with one LSB of noise.
+    color = lerp(color, bloom.SampleLevel(g_linear_clamp, input.uv, 0.0).rgb, p_bloom_strength);
     uint2 pixel = uint2(input.position.xy);
     float noise = (pcg(pixel.x + pcg(pixel.y)) >> 8) * (1.0 / 16777216.0);
+#ifdef TONEMAP_HDR
+    if (p_tonemap == 1)
+        color = hdr_tone(night_vision(color) * p_exposure);
+    else
+        color = saturate(color * p_exposure);
+    color = pq_encode(rec709_to_rec2020(color) * p_paper_white);
+    // Break up banding with one LSB (of ten bits) of noise.
+    return float4(color + (noise - 0.5) / 1023.0, 1.0);
+#else
+    if (p_tonemap == 1)
+        color = agx(night_vision(color) * p_exposure);
+    else
+        color = srgb_encode(saturate(color * p_exposure));
+    // Break up banding in smooth gradients with one LSB of noise.
     return float4(color + (noise - 0.5) / 255.0, 1.0);
+#endif
 }

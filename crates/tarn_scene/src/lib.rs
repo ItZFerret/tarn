@@ -19,13 +19,19 @@
 //! ```
 
 mod camera;
+mod climate;
 mod environment;
 mod landscape;
+mod light;
 mod mesh;
 
 pub use camera::Camera;
-pub use environment::{Atmosphere, Clouds, Environment, Ocean, Sun};
+pub use climate::{Calendar, Climate, Weather};
+pub use environment::{
+    Atmosphere, Clouds, Environment, Fog, Moon, NightSky, Ocean, Precipitation, Sun, Surfaces,
+};
 pub use landscape::{GROUND_KINDS, Ground, GroundLayer, GroundTextures, InlandWater, Landscape};
+pub use light::{Light, Spot};
 pub use mesh::{MeshData, Vertex};
 use tarn_rhi::Format;
 
@@ -109,6 +115,23 @@ pub struct Material {
     pub double_sided: bool,
     /// How many times the textures repeat across the mesh's UV range.
     pub uv_scale: f32,
+    /// Whether this is a plant's foliage, and how it changes through the
+    /// year: deciduous leaves turn golden in autumn and brown in winter,
+    /// evergreen needles stay green.
+    pub foliage: Foliage,
+}
+
+/// How a [`Material`] follows the seasons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Foliage {
+    /// Not a plant (rock, wood, metal): only snow and rain change it.
+    #[default]
+    None,
+    /// Leaves or needles that stay green all year (conifers).
+    Evergreen,
+    /// Leaves that turn in autumn and die back in winter (ferns, shrubs,
+    /// broadleaf trees).
+    Deciduous,
 }
 
 impl Default for Material {
@@ -125,6 +148,7 @@ impl Default for Material {
             alpha_cutoff: None,
             double_sided: false,
             uv_scale: 1.0,
+            foliage: Foliage::None,
         }
     }
 }

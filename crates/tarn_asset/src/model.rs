@@ -1,7 +1,10 @@
 //! The result of loading a model file: [`Model`] and its pieces.
 
 use glam::{Mat3, Mat4, Vec3};
+use tarn_rhi::Format;
 use tarn_scene::{ImageData, Material, MeshData, TextureId};
+
+use crate::TextureKind;
 
 /// A model loaded from a file: geometry, materials and decoded textures.
 ///
@@ -117,6 +120,7 @@ impl ModelMaterial {
             alpha_cutoff: self.alpha_cutoff,
             double_sided: self.double_sided,
             uv_scale: self.uv_scale,
+            foliage: tarn_scene::Foliage::None,
         }
     }
 
@@ -168,6 +172,39 @@ impl Model {
     /// Total number of triangles in all parts.
     pub fn triangle_count(&self) -> usize {
         self.parts.iter().map(|part| part.mesh.triangle_count()).sum()
+    }
+
+    /// What each of [`images`](Model::images) holds, judged by how the
+    /// materials use it, for [`block_compress`](crate::block_compress).
+    ///
+    /// An image is a [`TextureKind::Normal`] only if every material that uses
+    /// it uses it as a normal map, because the compressed form drops the blue
+    /// channel. Otherwise sRGB images are [`TextureKind::Color`] and linear
+    /// ones [`TextureKind::Data`].
+    pub fn image_kinds(&self) -> Vec<TextureKind> {
+        let mut normal = vec![None; self.images.len()];
+        for material in &self.materials {
+            let uses = [
+                (material.normal_texture, true),
+                (material.base_color_texture, false),
+                (material.orm_texture, false),
+                (material.emissive_texture, false),
+            ];
+            for (index, as_normal) in uses {
+                if let Some(slot) = index.and_then(|index| normal.get_mut(index)) {
+                    *slot = Some(slot.unwrap_or(true) && as_normal);
+                }
+            }
+        }
+        self.images
+            .iter()
+            .zip(normal)
+            .map(|(image, normal)| match normal {
+                Some(true) => TextureKind::Normal,
+                _ if image.data.format == Format::Rgba8Srgb => TextureKind::Color,
+                _ => TextureKind::Data,
+            })
+            .collect()
     }
 
     /// Bakes the transforms into the vertices and joins all parts that share a
@@ -388,5 +425,37 @@ mod tests {
         assert_eq!(converted.alpha_cutoff, Some(0.5));
         assert!(material.is_cutout());
         assert_eq!(ModelMaterial::default().to_material(&[]), Material::default());
+    }
+
+    #[test]
+    fn image_kinds_follow_how_materials_use_each_image() {
+        let image = |format| ModelImage {
+            name: "image".to_owned(),
+            data: ImageData::solid([128, 128, 255, 255], format),
+        };
+        let mut model = model(Vec::new(), Vec::new());
+        model.images = vec![
+            image(Format::Rgba8Srgb),  // base color
+            image(Format::Rgba8Unorm), // normal map
+            image(Format::Rgba8Unorm), // ORM
+            image(Format::Rgba8Unorm), // normal map in one material, ORM in another
+            image(Format::Rgba8Srgb),  // unused
+        ];
+        model.materials = vec![
+            ModelMaterial {
+                base_color_texture: Some(0),
+                normal_texture: Some(1),
+                orm_texture: Some(2),
+                ..ModelMaterial::default()
+            },
+            ModelMaterial { normal_texture: Some(3), ..ModelMaterial::default() },
+            ModelMaterial {
+                orm_texture: Some(3),
+                normal_texture: Some(9),
+                ..ModelMaterial::default()
+            },
+        ];
+        use TextureKind::*;
+        assert_eq!(model.image_kinds(), [Color, Normal, Data, Data, Color]);
     }
 }

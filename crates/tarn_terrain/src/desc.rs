@@ -68,6 +68,13 @@ pub struct TerrainDesc {
     /// generator picks the valley site that comes closest. Default 220,000
     /// (roughly 500 m across).
     pub lake_area: f32,
+    /// How strongly ice age glaciers reworked the mountains, from 0 (not
+    /// at all: river-cut V-shaped valleys) to 2. Glaciers widen valleys
+    /// into U-shaped troughs and scoop bowls out under the peaks. Default 1.
+    pub glaciation: f32,
+    /// Altitude above which glaciers formed, as a share of `max_height`.
+    /// Lower values glaciate more of the land. Default 0.5.
+    pub glacier_line: f32,
 }
 
 impl Default for TerrainDesc {
@@ -87,6 +94,8 @@ impl Default for TerrainDesc {
             river_mouth_width: 50.0,
             tributaries: 4,
             lake_area: 220_000.0,
+            glaciation: 1.0,
+            glacier_line: 0.5,
         }
     }
 }
@@ -115,6 +124,8 @@ impl TerrainDesc {
             river_mouth_width: self.river_mouth_width.max(self.river_source_width.max(1.0)),
             tributaries: self.tributaries,
             lake_area: self.lake_area.max(0.0),
+            glaciation: self.glaciation.clamp(0.0, 2.0),
+            glacier_line: self.glacier_line.clamp(0.1, 1.0),
         }
     }
 }

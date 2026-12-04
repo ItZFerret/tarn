@@ -16,6 +16,7 @@
 
 mod controls;
 mod options;
+mod overlay;
 mod scenes;
 mod tour;
 
@@ -29,13 +30,14 @@ use tarn::prelude::*;
 use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use controls::Controls;
 use options::Options;
+use overlay::{Overlay, Panel};
 use scenes::Scene;
 
 /// Handles to the viewer's own console variables.
@@ -50,6 +52,9 @@ struct Settings {
     tour_start: CVar<f32>,
     lighting: CVar<String>,
     denoise: CVar<bool>,
+    ray_regeneration: CVar<bool>,
+    #[cfg(feature = "radiance-cache")]
+    radiance_cache: CVar<bool>,
     reference_bounces: CVar<i32>,
     path_bounces: CVar<i32>,
     debug_view: CVar<i32>,
@@ -58,15 +63,33 @@ struct Settings {
     sharpness: CVar<f32>,
     exposure: CVar<f32>,
     auto_exposure: CVar<bool>,
-    sun_elevation: CVar<f32>,
-    sun_azimuth: CVar<f32>,
-    haze: CVar<f32>,
-    cloud_coverage: CVar<f32>,
+    day: CVar<f32>,
+    hour: CVar<f32>,
+    time_speed: CVar<f32>,
+    latitude: CVar<f32>,
+    weather: CVar<String>,
+    weather_auto: CVar<f32>,
+    preset: CVar<String>,
+    grass: CVar<bool>,
+    fog_steps: CVar<i32>,
+    fog_shadows: CVar<bool>,
+    precipitation: CVar<bool>,
+    motion_blur: CVar<f32>,
+    overlay: CVar<bool>,
+    hdr: CVar<String>,
+    hdr_paper_white: CVar<f32>,
+    hdr_peak: CVar<f32>,
+    dof: CVar<bool>,
+    dof_focus: CVar<f32>,
+    dof_f_number: CVar<f32>,
+    dof_focal_length: CVar<f32>,
     ocean: CVar<bool>,
     ocean_level: CVar<f32>,
-    ocean_wind: CVar<f32>,
-    ocean_wind_direction: CVar<f32>,
     ocean_choppiness: CVar<f32>,
+    compress_textures: CVar<bool>,
+    antilag: CVar<bool>,
+    pacing_log: CVar<bool>,
+    pacing_warmup: CVar<f32>,
 }
 
 impl Settings {
@@ -107,6 +130,17 @@ impl Settings {
                  reference (progressive path tracer)",
             ),
             denoise: cvars.register("r.denoise", true, "Denoise the hybrid integrator's output"),
+            ray_regeneration: cvars.register(
+                "r.ray_regeneration",
+                false,
+                "Denoise with AMD FSR Ray Regeneration (RDNA, DX12) instead of Tarn's denoiser",
+            ),
+            #[cfg(feature = "radiance-cache")]
+            radiance_cache: cvars.register(
+                "r.radiance_cache",
+                false,
+                "End real-time paths early in AMD FSR Radiance Caching, a neural radiance cache                  that learns the scene's lighting while it runs (DX12)",
+            ),
             path_bounces: cvars.register(
                 "r.pathtraced.bounces",
                 3,
@@ -120,7 +154,10 @@ impl Settings {
             debug_view: cvars.register(
                 "r.debug_view",
                 0,
-                "Debug view: 0 off, 1 albedo, 2 normals, 3 roughness, 4 depth, 5 motion,                  6 sun visibility, 7 indirect diffuse, 8 indirect specular",
+                concat!(
+                    "Debug view: 0 off, 1 albedo, 2 normals, 3 roughness, 4 depth, 5 motion, ",
+                    "6 sun visibility, 7 indirect diffuse, 8 indirect specular"
+                ),
             ),
             upscaling: cvars.register(
                 "r.upscaling",
@@ -143,38 +180,122 @@ impl Settings {
                 true,
                 "Adapt exposure to scene brightness",
             ),
-            sun_elevation: cvars.register(
-                "sun.elevation",
-                38.0,
-                "Angle of the sun above the horizon in degrees",
+            day: cvars.register(
+                "time.day",
+                174.0,
+                "Day of the year, 0 (1 January) to 365: sets the season",
             ),
-            sun_azimuth: cvars.register(
-                "sun.azimuth",
-                135.0,
-                "Compass direction of the sun in degrees (0 = north, 90 = east)",
+            hour: cvars.register("time.hour", 9.0, "Local solar time in hours (12 = noon)"),
+            time_speed: cvars.register(
+                "time.speed",
+                0.0,
+                "Hours that pass per second (0 = the clock stands still)",
             ),
-            haze: cvars.register("sky.haze", 1.5, "Haze density (1 = very clear day)"),
-            cloud_coverage: cvars.register(
-                "clouds.coverage",
-                0.42,
-                "Fraction of the sky covered by clouds (0 = none)",
+            latitude: cvars.register(
+                "world.latitude",
+                47.0,
+                "Latitude in degrees (north positive): the sun's path and the climate",
+            ),
+            weather: cvars.register(
+                "weather",
+                String::from("fair"),
+                "clear | fair | cloudy | overcast | foggy | rain | storm | snow",
+            ),
+            weather_auto: cvars.register(
+                "weather.auto",
+                0.0,
+                "Change the weather by itself about every this many seconds (0 = never)",
+            ),
+            preset: cvars.register(
+                "r.preset",
+                String::new(),
+                concat!(
+                    "Quality preset: low | medium | high | ultra; sets r.lighting, r.upscaling, ",
+                    "r.fog_steps, r.fog_shadows and r.grass (each can still be set after it)"
+                ),
+            ),
+            grass: cvars.register("r.grass", true, "Grow grass on the landscape near the camera"),
+            fog_steps: cvars.register(
+                "r.fog_steps",
+                16,
+                "Samples per pixel through fog (0 = no fog); each traces a shadow ray",
+            ),
+            fog_shadows: cvars.register(
+                "r.fog_shadows",
+                true,
+                "Light shafts: shadow the fog with a ray per sample",
+            ),
+            precipitation: cvars.register("r.precipitation", true, "Draw falling rain and snow"),
+            motion_blur: cvars.register(
+                "r.motion_blur",
+                0.5,
+                "Motion blur: fraction of the frame the shutter is open (0 = off)",
+            ),
+            overlay: cvars.register(
+                "app.overlay",
+                true,
+                "Show the settings panel (Tab toggles it; off in --frames runs unless set)",
+            ),
+            hdr: cvars.register(
+                "r.hdr",
+                "auto".to_string(),
+                concat!(
+                    "HDR10 output: auto (when Windows has the display in HDR mode) | on | off. ",
+                    "Not with frame generation"
+                ),
+            ),
+            hdr_paper_white: cvars.register(
+                "r.hdr.paper_white",
+                200.0,
+                "HDR: brightness of white in nits (what SDR white would be)",
+            ),
+            hdr_peak: cvars.register(
+                "r.hdr.peak",
+                0.0,
+                "HDR: the display's peak brightness in nits (0 = as the display reports it)",
+            ),
+            dof: cvars.register("r.dof", false, "Depth of field"),
+            dof_focus: cvars.register(
+                "r.dof.focus",
+                0.0,
+                "Focus distance in meters (0 = focus on the center of the screen)",
+            ),
+            dof_f_number: cvars.register(
+                "r.dof.f_number",
+                2.8,
+                "Aperture f-number: smaller blurs more",
+            ),
+            dof_focal_length: cvars.register(
+                "r.dof.focal_length",
+                50.0,
+                "Lens focal length in millimeters: longer blurs more",
             ),
             ocean: cvars.register("ocean.enabled", false, "Fill the world with sea"),
             ocean_level: cvars.register("ocean.level", 0.0, "Height of calm water in meters"),
-            ocean_wind: cvars.register(
-                "ocean.wind",
-                9.0,
-                "Wind speed over the sea in meters per second",
-            ),
-            ocean_wind_direction: cvars.register(
-                "ocean.wind_direction",
-                60.0,
-                "Compass direction the wind blows toward in degrees",
-            ),
             ocean_choppiness: cvars.register(
                 "ocean.choppiness",
                 1.0,
                 "How sharply wave crests peak (0 = rounded)",
+            ),
+            compress_textures: cvars.register(
+                "asset.compress",
+                true,
+                "Block-compress material textures (BC7/BC5), cached in assets/cache/textures",
+            ),
+            antilag: cvars.register(
+                "r.antilag",
+                true,
+                "AMD Anti-Lag 2: lower input latency (AMD GPUs; ignored elsewhere)",
+            ),
+            pacing_log: cvars.register(
+                "app.pacing_log",
+                false,
+                "Measure present and display pacing and log a summary on exit",
+            ),
+            pacing_warmup: cvars.register(
+                "app.pacing_warmup",
+                3.0,
+                "Seconds after start-up before app.pacing_log starts measuring",
             ),
         }
     }
@@ -188,6 +309,8 @@ struct Graphics {
     swapchain: Swapchain,
     /// FSR frame generation, when the swapchain was created with it.
     generator: Option<tarn::FrameGenerator>,
+    /// AMD Anti-Lag 2, on AMD GPUs. Released before the device.
+    anti_lag: Option<tarn::AntiLag>,
     device: Device,
     scene: Scene,
     window: Window,
@@ -201,14 +324,23 @@ struct Viewer {
     graphics: Option<Graphics>,
     controls: Controls,
     camera: Camera,
+    /// The date, time of day and weather, which light and dress the scene.
+    climate: Climate,
     /// Whether the camera is on the scene's guided flight.
     touring: bool,
+    /// The settings panel, once the window exists.
+    overlay: Option<Overlay>,
     started: Instant,
     last_frame: Instant,
     frames: u64,
     /// Smoothed frame time in milliseconds, for the title bar.
     frame_ms: f32,
     last_title_update: Instant,
+    /// The frame count when Anti-Lag 2 last marked the reading of input, so
+    /// that it marks once per frame.
+    anti_lag_frame: Option<u64>,
+    /// Presentation pacing measurements (`app.pacing_log`), once warmed up.
+    pacing: Option<tarn::PacingLog>,
     /// The first error raised inside an event callback, reported after the
     /// loop ends (event callbacks cannot return errors themselves).
     failure: Option<Box<dyn Error>>,
@@ -248,6 +380,25 @@ impl Viewer {
             None => Swapchain::new(&mut device, &window, size.width, size.height)?,
         };
         swapchain.vsync = self.cvars.get(self.settings.vsync) && self.options.frames.is_none();
+        let hdr = self.choose_hdr(&mut device, &mut swapchain, generator.is_some())?;
+        // Anti-Lag 2 is set up whatever `r.antilag` says, so that it can be
+        // switched on and off while running.
+        let anti_lag = match tarn::AntiLag::new(&device) {
+            Ok(anti_lag) => {
+                info!(
+                    enabled = self.cvars.get(self.settings.antilag),
+                    "AMD Anti-Lag 2 is available"
+                );
+                Some(anti_lag)
+            }
+            Err(error) => {
+                info!("{error}; running without it");
+                None
+            }
+        };
+        if let (Some(generator), Some(anti_lag)) = (&mut generator, &anti_lag) {
+            generator.link_anti_lag(anti_lag);
+        }
 
         let executable_dir =
             std::env::current_exe()?.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -268,6 +419,11 @@ impl Viewer {
             other => return Err(format!("r.lighting: unknown integrator '{other}'").into()),
         };
         renderer.settings.denoise = self.cvars.get(self.settings.denoise);
+        renderer.settings.ray_regeneration = self.cvars.get(self.settings.ray_regeneration);
+        #[cfg(feature = "radiance-cache")]
+        {
+            renderer.settings.radiance_cache = self.cvars.get(self.settings.radiance_cache);
+        }
         renderer.settings.upscaling = match self.cvars.get(self.settings.upscaling).as_str() {
             "off" => Upscaling::Off,
             name => Upscaling::Fsr(
@@ -283,17 +439,37 @@ impl Viewer {
             debug_view_from_index(self.cvars.get(self.settings.debug_view));
         renderer.settings.exposure_ev = self.cvars.get(self.settings.exposure);
         renderer.settings.auto_exposure.enabled = self.cvars.get(self.settings.auto_exposure);
-        renderer.environment.sun.elevation =
-            self.cvars.get(self.settings.sun_elevation).to_radians();
-        renderer.environment.sun.azimuth = self.cvars.get(self.settings.sun_azimuth).to_radians();
-        renderer.environment.atmosphere.haze_density = self.cvars.get(self.settings.haze);
-        renderer.environment.clouds.coverage = self.cvars.get(self.settings.cloud_coverage);
+        renderer.settings.grass = self.cvars.get(self.settings.grass);
+        renderer.settings.fog_steps = self.cvars.get(self.settings.fog_steps).max(0) as u32;
+        renderer.settings.fog_shadows = self.cvars.get(self.settings.fog_shadows);
+        renderer.settings.precipitation = self.cvars.get(self.settings.precipitation);
+        renderer.settings.motion_blur = self.cvars.get(self.settings.motion_blur);
+        if let Some(hdr) = hdr {
+            renderer.settings.hdr = hdr;
+        }
+        renderer.settings.depth_of_field =
+            self.cvars.get(self.settings.dof).then(|| DepthOfField {
+                focus_distance: self.cvars.get(self.settings.dof_focus),
+                f_number: self.cvars.get(self.settings.dof_f_number),
+                focal_length: self.cvars.get(self.settings.dof_focal_length),
+            });
         let ocean = &mut renderer.environment.ocean;
         ocean.enabled = self.cvars.get(self.settings.ocean);
         ocean.sea_level = self.cvars.get(self.settings.ocean_level);
-        ocean.wind_speed = self.cvars.get(self.settings.ocean_wind);
-        ocean.wind_direction = self.cvars.get(self.settings.ocean_wind_direction).to_radians();
         ocean.choppiness = self.cvars.get(self.settings.ocean_choppiness);
+        self.climate = Climate::new(Calendar {
+            day_of_year: self.cvars.get(self.settings.day).rem_euclid(365.25),
+            hour: self.cvars.get(self.settings.hour).rem_euclid(24.0),
+            latitude: self.cvars.get(self.settings.latitude).clamp(-89.0, 89.0).to_radians(),
+        });
+        let weather_name = self.cvars.get(self.settings.weather);
+        let weather = Weather::named(&weather_name)
+            .ok_or_else(|| format!("weather: unknown kind of weather '{weather_name}'"))?;
+        self.climate.set_weather(weather, 0.0);
+        // Start with the ground as that weather would have left it.
+        self.climate.settle();
+        let auto = self.cvars.get(self.settings.weather_auto);
+        self.climate.auto_change = (auto > 0.0).then_some(auto);
         let scene = match self.cvars.get(self.settings.scene).as_str() {
             "test" => Scene::test_scene(&mut device, &mut renderer)?,
             "island" => {
@@ -301,7 +477,9 @@ impl Viewer {
                 if !self.options.cvar_overrides.iter().any(|(name, _)| name == "ocean.enabled") {
                     renderer.environment.ocean.enabled = true;
                 }
-                Scene::island(&mut device, &mut renderer, &find_asset_dir(&executable_dir)?)?
+                let asset_dir = find_asset_dir(&executable_dir)?;
+                let compress = self.cvars.get(self.settings.compress_textures);
+                Scene::island(&mut device, &mut renderer, &asset_dir, compress)?
             }
             other => return Err(format!("app.scene: unknown scene '{other}'").into()),
         };
@@ -314,7 +492,45 @@ impl Viewer {
             && self.options.camera.is_none();
         device.flush()?;
         info!(width, height, "viewer ready");
-        Ok(Graphics { renderer, swapchain, generator, device, scene, window })
+        Ok(Graphics { renderer, swapchain, generator, anti_lag, device, scene, window })
+    }
+
+    /// Switches the swapchain to HDR10 if `r.hdr` asks for it and the
+    /// display can show it, and returns the HDR brightness to render with
+    /// (`None` for SDR).
+    fn choose_hdr(
+        &self,
+        device: &mut Device,
+        swapchain: &mut Swapchain,
+        generating: bool,
+    ) -> Result<Option<HdrOutput>, Box<dyn Error>> {
+        let display = swapchain.display_info();
+        let wanted = match self.cvars.get(self.settings.hdr).as_str() {
+            "auto" => display.is_some_and(|display| display.hdr),
+            "on" => true,
+            "off" => false,
+            other => return Err(format!("r.hdr: expected auto, on or off, not '{other}'").into()),
+        };
+        if !wanted {
+            return Ok(None);
+        }
+        if generating {
+            warn!("HDR output is not available with frame generation; staying in SDR");
+            return Ok(None);
+        }
+        if !swapchain.set_hdr(device, true)? {
+            warn!("the swapchain cannot present HDR10; staying in SDR");
+            return Ok(None);
+        }
+        let reported = display.map_or(0.0, |display| display.max_luminance);
+        let peak = match self.cvars.get(self.settings.hdr_peak) {
+            peak if peak > 0.0 => peak,
+            _ if reported > 0.0 => reported,
+            _ => 1000.0,
+        };
+        let paper_white = self.cvars.get(self.settings.hdr_paper_white).max(1.0);
+        info!(paper_white, peak, "HDR10 output");
+        Ok(Some(HdrOutput { paper_white, peak }))
     }
 
     fn frame(&mut self) -> Result<bool, Box<dyn Error>> {
@@ -322,7 +538,7 @@ impl Viewer {
         let Some(graphics) = &mut self.graphics else {
             return Ok(true);
         };
-        let Graphics { renderer, swapchain, generator, device, scene, window } = graphics;
+        let Graphics { renderer, swapchain, generator, anti_lag, device, scene, window } = graphics;
 
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -357,23 +573,60 @@ impl Viewer {
 
         match &scene.tour {
             Some(tour) if self.touring => {
-                let (camera, sun_elevation) =
-                    tour.sample(time + self.cvars.get(self.settings.tour_start));
+                let (camera, hour) = tour.sample(time + self.cvars.get(self.settings.tour_start));
                 self.camera = camera;
-                renderer.environment.sun.elevation = sun_elevation;
+                self.climate.calendar.hour = hour;
             }
             _ => {
                 self.controls.update_camera(&mut self.camera, delta);
-                // Back to the time of day that was asked for.
-                renderer.environment.sun.elevation =
-                    self.cvars.get(self.settings.sun_elevation).to_radians();
+                self.climate.calendar.advance(self.cvars.get(self.settings.time_speed) * delta);
             }
         }
+        self.climate.update(delta);
+        self.climate.apply(&mut renderer.environment, self.camera.position.y);
         if self.cvars.get(self.settings.animate) {
-            scene.update(renderer, time);
+            scene.update(device, renderer, time)?;
         }
         let view = View { camera: self.camera, time, delta_time: delta };
+        // The panel is laid out before rendering so that what it changes
+        // shows this frame, and drawn over the result.
+        let overlay_frame = match &mut self.overlay {
+            Some(overlay) => {
+                let mut time_speed = self.cvars.get(self.settings.time_speed);
+                let mut panel = Panel {
+                    settings: &mut renderer.settings,
+                    climate: &mut self.climate,
+                    time_speed: &mut time_speed,
+                    touring: &mut self.touring,
+                    frame_ms: self.frame_ms,
+                    timings: device.gpu_timings(),
+                    hdr: swapchain.is_hdr(),
+                };
+                let frame = overlay.run(window, &mut panel);
+                self.cvars.set(self.settings.time_speed, time_speed);
+                self.touring &= scene.tour.is_some();
+                frame
+            }
+            None => None,
+        };
         renderer.render(device, &view, swapchain.current())?;
+        if let Some(frame) = &overlay_frame {
+            let (primitives, textures, scale) =
+                (&frame.primitives, &frame.textures, frame.pixels_per_point);
+            match generator {
+                // With frame generation the panel goes into a layer of its
+                // own, which the swapchain blends over every frame it shows
+                // instead of interpolating it with the scene.
+                Some(generator) => {
+                    let layer = generator.ui_layer(device)?;
+                    renderer.render_overlay_layer(device, layer, primitives, textures, scale)?;
+                }
+                None => {
+                    let target = swapchain.current();
+                    renderer.render_overlay(device, target, primitives, textures, scale)?;
+                }
+            }
+        }
         if let Some(generator) = generator {
             let frame = renderer.generation_frame(&view);
             generator.prepare(device, frame.as_ref())?;
@@ -383,14 +636,44 @@ impl Viewer {
         let last_frame = self.options.frames.is_some_and(|limit| self.frames >= limit)
             || self.options.exit_after.is_some_and(|limit| self.started.elapsed() >= limit);
         if last_frame && let Some(path) = &self.options.screenshot {
-            let (width, height) = swapchain.size();
-            let pixels = device.read_texture(swapchain.current())?;
-            save_png(path, width, height, pixels)?;
+            let is_exr = path.extension().is_some_and(|extension| extension == "exr");
+            match renderer.hdr_frame() {
+                Some((hdr, to_nits)) if is_exr => {
+                    let (width, height) = swapchain.size();
+                    let pixels = device.read_texture(hdr)?;
+                    save_exr(path, width, height, &pixels, to_nits)?;
+                }
+                _ => {
+                    let (width, height) = swapchain.size();
+                    let mut pixels = device.read_texture(swapchain.current())?;
+                    if swapchain.is_hdr() {
+                        hdr10_to_srgb(&mut pixels, renderer.settings.hdr.paper_white);
+                    }
+                    save_png(path, width, height, pixels)?;
+                }
+            }
             info!("saved {}", path.display());
         }
 
         device.submit()?;
+        if let Some(anti_lag) = anti_lag {
+            // Frame generation needs to know where the rendered frame ends.
+            anti_lag.mark_end_of_frame();
+        }
+        let present_started = Instant::now();
         swapchain.present(device)?;
+        if self.cvars.get(self.settings.pacing_log) {
+            match &mut self.pacing {
+                Some(pacing) => pacing.presented(present_started),
+                None => {
+                    let warmup = self.cvars.get(self.settings.pacing_warmup).max(0.0);
+                    if self.started.elapsed().as_secs_f32() >= warmup {
+                        info!("measuring presentation pacing");
+                        self.pacing = Some(tarn::PacingLog::new(swapchain));
+                    }
+                }
+            }
+        }
 
         if self.last_title_update.elapsed() > Duration::from_millis(500) {
             self.last_title_update = Instant::now();
@@ -401,9 +684,14 @@ impl Viewer {
                 .map(|timing| format!("  {} {:.2}", timing.name, timing.milliseconds))
                 .collect();
             let generating = generator.as_ref().is_some_and(|generator| generator.active());
+            let calendar = &self.climate.calendar;
             window.set_title(&format!(
-                "{} | {:.1} fps{} ({:.2} ms) | GPU ms:{gpu}",
+                "{} | {} day {:.0} {:02}:{:02} | {:.1} fps{} ({:.2} ms) | GPU ms:{gpu}",
                 self.cvars.get(self.settings.title),
+                calendar.season_name(),
+                calendar.day_of_year,
+                calendar.hour.floor(),
+                (calendar.hour.fract() * 60.0).floor(),
                 1000.0 / self.frame_ms.max(0.001),
                 if generating { " rendered, twice that shown" } else { "" },
                 self.frame_ms,
@@ -416,7 +704,19 @@ impl Viewer {
         let Some(graphics) = self.graphics.take() else {
             return;
         };
-        let Graphics { renderer, swapchain, generator, mut device, window, .. } = graphics;
+        let Graphics { renderer, swapchain, generator, anti_lag, mut device, window, .. } =
+            graphics;
+        // The pacing log holds on to the swapchain until it finishes.
+        if let Some(pacing) = self.pacing.take() {
+            let generating = generator.as_ref().is_some_and(|generator| generator.active());
+            info!(
+                frame_generation = generating,
+                vsync = swapchain.vsync,
+                anti_lag = anti_lag.as_ref().is_some_and(|anti_lag| anti_lag.enabled()),
+                "presentation pacing:\n{}",
+                pacing.finish()
+            );
+        }
         for timing in device.gpu_timings() {
             info!(
                 "GPU {:indent$}{}: {:.3} ms",
@@ -447,18 +747,50 @@ impl Viewer {
         if let Err(error) = destroyed {
             warn!("while shutting down: {error}");
         }
+        // Anti-Lag 2 must be released before the device.
+        drop(anti_lag);
         drop(device);
         drop(window);
     }
 }
 
 impl ApplicationHandler for Viewer {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
+        // Anti-Lag 2 marks where input is read: here, before this round's
+        // keyboard and mouse events arrive, since the frame that follows
+        // shows them. Once per rendered frame, and not once the loop is
+        // ending (perhaps because the device was lost, when the driver
+        // would wait for frames that never finish).
+        if event_loop.exiting() || self.failure.is_some() {
+            return;
+        }
+        let Some(Graphics { anti_lag: slot @ Some(_), .. }) = &mut self.graphics else {
+            return;
+        };
+        if self.anti_lag_frame == Some(self.frames) {
+            return;
+        }
+        self.anti_lag_frame = Some(self.frames);
+        let enabled = self.cvars.get(self.settings.antilag);
+        if let Some(Err(error)) = slot.as_mut().map(|anti_lag| anti_lag.update(enabled, 0)) {
+            warn!("{error}; running without it");
+            *slot = None;
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.graphics.is_some() {
             return;
         }
         match self.create_graphics(event_loop) {
             Ok(graphics) => {
+                // Automated runs leave the panel out of their screenshots
+                // unless asked for it.
+                let asked =
+                    self.options.cvar_overrides.iter().any(|(name, _)| name == "app.overlay");
+                let visible = self.cvars.get(self.settings.overlay)
+                    && (self.options.frames.is_none() || asked);
+                self.overlay = Some(Overlay::new(&graphics.window, visible));
                 self.graphics = Some(graphics);
                 self.started = Instant::now();
                 self.last_frame = Instant::now();
@@ -471,6 +803,14 @@ impl ApplicationHandler for Viewer {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // The panel gets first look at input; what it uses, the camera
+        // does not see.
+        if let (Some(overlay), Some(graphics)) = (&mut self.overlay, &self.graphics)
+            && overlay.on_event(&graphics.window, &event)
+            && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CloseRequested)
+        {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -490,6 +830,11 @@ impl ApplicationHandler for Viewer {
                 };
                 let settings = &mut graphics.renderer.settings;
                 match key {
+                    KeyCode::Tab => {
+                        if let Some(overlay) = &mut self.overlay {
+                            overlay.visible = !overlay.visible;
+                        }
+                    }
                     KeyCode::F1 => settings.debug_view = DebugView::None,
                     KeyCode::F2 => settings.debug_view = DebugView::Albedo,
                     KeyCode::F3 => settings.debug_view = DebugView::Normals,
@@ -513,9 +858,10 @@ impl ApplicationHandler for Viewer {
                             generator.enabled = !generator.enabled;
                             info!(enabled = generator.enabled, "frame generation");
                         }
-                        None => info!(
-                            "frame generation needs its own swapchain: start with                              --set r.frame_generation=true"
-                        ),
+                        None => info!(concat!(
+                            "frame generation needs its own swapchain: start with ",
+                            "--set r.frame_generation=true"
+                        )),
                     },
                     // With automatic exposure on, the keys bias the meter;
                     // otherwise they set the exposure directly.
@@ -529,6 +875,27 @@ impl ApplicationHandler for Viewer {
                     }
                     KeyCode::KeyX => {
                         settings.auto_exposure.enabled = !settings.auto_exposure.enabled;
+                    }
+                    KeyCode::KeyK => self.climate.calendar.advance(-1.0),
+                    KeyCode::KeyL => self.climate.calendar.advance(1.0),
+                    KeyCode::KeyM => {
+                        self.climate.calendar.advance(24.0 * 30.5);
+                        info!(
+                            day = self.climate.calendar.day_of_year,
+                            "{}",
+                            self.climate.calendar.season_name()
+                        );
+                    }
+                    KeyCode::KeyJ => {
+                        let presets = &Weather::PRESETS;
+                        let current = presets
+                            .iter()
+                            .position(|(_, weather)| *weather == self.climate.weather)
+                            .unwrap_or(0);
+                        let (name, next) = presets[(current + 1) % presets.len()];
+                        // Over a few seconds, as real weather would (only faster).
+                        self.climate.set_weather(next, 6.0);
+                        info!("weather: {name}");
                     }
                     _ => {}
                 }
@@ -608,6 +975,31 @@ fn find_asset_dir(executable_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     Err("could not find the `assets` directory; set TARN_ASSET_DIR".into())
 }
 
+/// Sets the cvars a quality preset covers to its values.
+fn apply_preset(cvars: &mut CVars, settings: &Settings, preset: Preset) {
+    let values = RenderSettings::default().with_preset(preset);
+    let lighting = match values.lighting {
+        LightingMode::Hybrid => "hybrid",
+        LightingMode::PathTraced => "pathtraced",
+        LightingMode::Reference => "reference",
+    };
+    cvars.set(settings.lighting, lighting.to_string());
+    if let Upscaling::Fsr(quality) = values.upscaling {
+        let name = match quality {
+            UpscaleQuality::NativeAa => "native",
+            UpscaleQuality::Quality => "quality",
+            UpscaleQuality::Balanced => "balanced",
+            UpscaleQuality::Performance => "performance",
+            UpscaleQuality::UltraPerformance => "ultra",
+        };
+        cvars.set(settings.upscaling, name.to_string());
+    }
+    cvars.set(settings.path_bounces, values.path_bounces as i32);
+    cvars.set(settings.fog_steps, values.fog_steps as i32);
+    cvars.set(settings.fog_shadows, values.fog_shadows);
+    cvars.set(settings.grass, values.grass);
+}
+
 fn debug_view_from_index(index: i32) -> DebugView {
     match index {
         1 => DebugView::Albedo,
@@ -619,6 +1011,77 @@ fn debug_view_from_index(index: i32) -> DebugView {
         7 => DebugView::IndirectDiffuse,
         8 => DebugView::IndirectSpecular,
         _ => DebugView::None,
+    }
+}
+
+/// Saves 16-bit float RGBA pixels as an OpenEXR file, in nits.
+fn save_exr(
+    path: &Path,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    to_nits: f32,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let values: Vec<f32> = pixels
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            let value = half_to_f32(u16::from_le_bytes(*bytes));
+            // Color is scaled to nits; alpha stays as it is.
+            if index % 4 == 3 { value } else { value * to_nits }
+        })
+        .collect();
+    let image = image::Rgba32FImage::from_raw(width, height, values)
+        .ok_or("the frame's pixel data does not match its size")?;
+    image.save(path)?;
+    Ok(())
+}
+
+/// Converts an IEEE half-precision float to single precision.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f32::from(bits & 0x3ff);
+    sign * match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
+/// Converts HDR10 pixels (Rec. 2020, PQ, 10 bits per channel) in place to
+/// 8-bit sRGB, with `paper_white` nits as white, for a screenshot.
+fn hdr10_to_srgb(pixels: &mut [u8], paper_white: f32) {
+    // Inverse of the PQ curve (SMPTE ST 2084), to nits.
+    let pq_decode = |code: u32| {
+        let (m1, m2) = (0.159_301_76_f32, 78.843_75_f32);
+        let (c1, c2, c3) = (0.835_937_5_f32, 18.851_562_f32, 18.687_5_f32);
+        let e = (code as f32 / 1023.0).powf(1.0 / m2);
+        let y = ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1);
+        y * 10000.0
+    };
+    // Rec. 2020 to Rec. 709 (the inverse of BT.2087's matrix).
+    const REC709: [[f32; 3]; 3] = [
+        [1.660_491, -0.587_641, -0.072_850],
+        [-0.124_551, 1.132_9, -0.008_349],
+        [-0.018_151, -0.100_579, 1.118_73],
+    ];
+    let srgb = |linear: f32| {
+        let c = linear.clamp(0.0, 1.0);
+        let encoded = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (encoded * 255.0 + 0.5) as u8
+    };
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let packed = u32::from_le_bytes(*pixel);
+        let rec2020 = [0, 10, 20].map(|shift| pq_decode((packed >> shift) & 1023) / paper_white);
+        let rgb = REC709.map(|row| row.iter().zip(rec2020).map(|(m, c)| m * c).sum::<f32>());
+        *pixel = [srgb(rgb[0]), srgb(rgb[1]), srgb(rgb[2]), 255];
     }
 }
 
@@ -663,6 +1126,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     for (name, value) in &options.cvar_overrides {
         cvars.set_from_str(name, value)?;
     }
+    // A preset sets several cvars at once; anything set explicitly wins.
+    let preset_name = cvars.get(settings.preset);
+    if !preset_name.is_empty() {
+        let preset = Preset::from_name(&preset_name)
+            .ok_or_else(|| format!("r.preset: unknown '{preset_name}'"))?;
+        apply_preset(&mut cvars, &settings, preset);
+        for (name, value) in &options.cvar_overrides {
+            cvars.set_from_str(name, value)?;
+        }
+    }
 
     if options.list_cvars {
         for cvar in cvars.iter() {
@@ -679,12 +1152,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         graphics: None,
         controls: Controls::default(),
         camera: Camera::default(),
+        climate: Climate::new(Calendar::default()),
         touring: false,
+        overlay: None,
         started: Instant::now(),
         last_frame: Instant::now(),
         frames: 0,
         frame_ms: 16.0,
         last_title_update: Instant::now(),
+        anti_lag_frame: None,
+        pacing: None,
         failure: None,
     };
     event_loop.run_app(&mut viewer)?;

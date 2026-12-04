@@ -36,6 +36,9 @@ Keys:
   N                        Toggle the denoiser
   [ ]                      Darker / brighter
   X                        Toggle automatic exposure
+  K L                      An hour earlier / later
+  M                        A month later (the seasons)
+  J                        Next kind of weather
   Esc                      Quit
 ";
 

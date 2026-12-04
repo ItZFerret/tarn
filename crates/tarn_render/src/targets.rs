@@ -35,6 +35,39 @@ impl Signals {
     }
 }
 
+/// Textures that only the AMD FSR Ray Regeneration denoiser reads.
+#[derive(Clone, Copy)]
+pub(crate) struct RayRegenerationInputs {
+    /// View-space z (negative in front of the camera).
+    pub(crate) linear_depth: Handle<Texture>,
+    /// What the denoised diffuse light is multiplied by, square-rooted.
+    pub(crate) diffuse_albedo: Handle<Texture>,
+    /// What the denoised specular light is multiplied by, square-rooted.
+    pub(crate) specular_albedo: Handle<Texture>,
+    /// The G-buffer's normal, roughness and material type, in a format the
+    /// SDK knows.
+    pub(crate) normals: Handle<Texture>,
+}
+
+impl RayRegenerationInputs {
+    fn new(device: &mut Device, width: u32, height: u32) -> Result<Self> {
+        let usage = TextureUsage::STORAGE | TextureUsage::SAMPLED;
+        let mut texture = |name: &str, format| {
+            device.create_texture(&TextureDesc::new_2d(name, width, height, format, usage))
+        };
+        Ok(Self {
+            linear_depth: texture("ray regeneration linear depth", Format::R32Float)?,
+            diffuse_albedo: texture("ray regeneration diffuse albedo", Format::Rgba8Unorm)?,
+            specular_albedo: texture("ray regeneration specular albedo", Format::Rgba8Unorm)?,
+            normals: texture("ray regeneration normals", Format::R10G10B10A2Unorm)?,
+        })
+    }
+
+    pub(crate) fn all(&self) -> [Handle<Texture>; 4] {
+        [self.linear_depth, self.diffuse_albedo, self.specular_albedo, self.normals]
+    }
+}
+
 /// Mirrors `GBufferIndices` in `shaders/geometry/gbuffer_output.hlsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,6 +104,9 @@ pub(crate) struct Targets {
     /// Scratch pair for the spatial filter; `filter[0]` holds the final
     /// denoised lighting after the last pass (and until next frame's filter).
     pub(crate) filter: [Signals; 2],
+    /// Inputs to AMD FSR Ray Regeneration that the G-buffer does not hold
+    /// in the form it wants; see `shaders/denoise/ray_regeneration_inputs.hlsl`.
+    pub(crate) ray_regeneration: RayRegenerationInputs,
 
     /// Lit scene radiance, multiplied by the exposure.
     pub(crate) scene_color: Handle<Texture>,
@@ -136,6 +172,7 @@ impl Targets {
                 Signals::new(device, "filter 0", width, height)?,
                 Signals::new(device, "filter 1", width, height)?,
             ],
+            ray_regeneration: RayRegenerationInputs::new(device, width, height)?,
             scene_color,
             opaque_color,
             opaque_depth,
@@ -182,6 +219,7 @@ impl Targets {
             .chain([self.depth, self.prev_normal, self.scene_color, self.accumulation])
             .chain([self.opaque_color, self.opaque_depth])
             .chain(self.view_depth)
+            .chain(self.ray_regeneration.all())
             .chain(signals.iter().flat_map(Signals::all));
         for texture in textures {
             device.destroy_texture(texture);

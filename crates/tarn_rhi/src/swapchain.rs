@@ -18,6 +18,25 @@ use crate::util::device_error;
 /// Number of back buffers.
 const BUFFER_COUNT: u32 = 3;
 
+/// The back buffers' format and color space for HDR10: 10 bits per channel,
+/// Rec. 2020 primaries, PQ (SMPTE ST 2084) encoding of absolute luminance.
+const HDR_FORMAT: Format = Format::R10G10B10A2Unorm;
+const HDR_COLOR_SPACE: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+
+/// What the display showing a window can do, as Windows reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayInfo {
+    /// Whether Windows runs the display in HDR mode ("Use HDR" in the
+    /// display settings).
+    pub hdr: bool,
+    /// The brightest the display gets over a small area, in nits.
+    pub max_luminance: f32,
+    /// The brightest it can make the whole screen at once, in nits.
+    pub max_full_frame_luminance: f32,
+    /// Its black level, in nits.
+    pub min_luminance: f32,
+}
+
 /// What `IDXGIFactory2::CreateSwapChainForHwnd` takes, as raw pointers, for
 /// [`Swapchain::new_with`].
 #[doc(hidden)]
@@ -38,6 +57,10 @@ pub struct RawSwapchainParams {
 /// Each frame, render into [`current`](Swapchain::current), transition it to
 /// [`ResourceState::Present`], call [`Device::submit`] and then
 /// [`present`](Swapchain::present).
+///
+/// The back buffers start out 8-bit sRGB (SDR). [`set_hdr`](Swapchain::set_hdr)
+/// switches them to HDR10 (see [`is_hdr`](Swapchain::is_hdr) for what to
+/// write then), which shows the full range of an HDR display.
 pub struct Swapchain {
     swapchain: IDXGISwapChain4,
     buffers: Vec<Handle<Texture>>,
@@ -231,6 +254,76 @@ impl Swapchain {
     /// The pixel format of the back buffers.
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Whether the back buffers are HDR10: [`Format::R10G10B10A2Unorm`]
+    /// holding Rec. 2020 color encoded with the PQ curve, where 1.0 is
+    /// 10 000 nits. Otherwise they are [`Format::Rgba8Unorm`] holding
+    /// sRGB-encoded color.
+    pub fn is_hdr(&self) -> bool {
+        self.format == HDR_FORMAT
+    }
+
+    /// What the display the window is mostly on can do, or `None` if
+    /// Windows does not say. This asks every time it is called, so it
+    /// follows the window from one display to another; but DXGI remembers
+    /// each display's mode from when the program started, so turning HDR on
+    /// or off in Windows' settings shows up only after a restart.
+    pub fn display_info(&self) -> Option<DisplayInfo> {
+        // SAFETY: plain queries on live objects.
+        let desc = unsafe {
+            let output = self.swapchain.GetContainingOutput().ok()?;
+            let output: IDXGIOutput6 = output.cast().ok()?;
+            output.GetDesc1().ok()?
+        };
+        Some(DisplayInfo {
+            hdr: desc.ColorSpace == HDR_COLOR_SPACE,
+            max_luminance: desc.MaxLuminance,
+            max_full_frame_luminance: desc.MaxFullFrameLuminance,
+            min_luminance: desc.MinLuminance,
+        })
+    }
+
+    /// Switches the back buffers to HDR10 (`hdr` true) or back to SDR, and
+    /// returns whether they are HDR afterwards: the switch is refused, and
+    /// the buffers stay SDR, if the swapchain cannot present HDR10. Waits
+    /// for the GPU to go idle when anything changes.
+    pub fn set_hdr(&mut self, device: &mut Device, hdr: bool) -> Result<bool> {
+        if hdr == self.is_hdr() {
+            return Ok(hdr);
+        }
+        if hdr && !self.supports_color_space(HDR_COLOR_SPACE) {
+            return Ok(false);
+        }
+        let (format, color_space) = if hdr {
+            (HDR_FORMAT, HDR_COLOR_SPACE)
+        } else {
+            (Format::Rgba8Unorm, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        };
+        for buffer in self.buffers.drain(..) {
+            device.destroy_texture(buffer);
+        }
+        device.flush()?;
+        // SAFETY: no references to the back buffers remain.
+        unsafe {
+            self.swapchain
+                .ResizeBuffers(0, self.width, self.height, format.dxgi(), self.flags)
+                .map_err(device_error("changing the swapchain's format"))?;
+            self.swapchain
+                .SetColorSpace1(color_space)
+                .map_err(device_error("setting the swapchain's color space"))?;
+        }
+        self.format = format;
+        self.acquire_buffers(device)?;
+        Ok(hdr)
+    }
+
+    fn supports_color_space(&self, color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+        // SAFETY: plain query on a live swapchain.
+        let support = unsafe { self.swapchain.CheckColorSpaceSupport(color_space) };
+        support.is_ok_and(|flags| {
+            flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
+        })
     }
 
     /// Shows the current back buffer. Call after [`Device::submit`].

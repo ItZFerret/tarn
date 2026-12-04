@@ -24,12 +24,17 @@
 //! # }
 //! ```
 
-use tarn_asset::{IMPOSTER_ALPHA_CUTOFF, ImposterSource, Model};
+use std::time::Instant;
+
+use tarn_asset::{IMPOSTER_ALPHA_CUTOFF, ImposterSource, Model, TextureKind, TextureOptions};
 use tarn_core::Result;
 use tarn_core::math::*;
 use tarn_render::Renderer;
 use tarn_rhi::Device;
 use tarn_scene::*;
+use tracing::info;
+
+use crate::world::{MIB, texture_memory};
 
 /// One level of detail of a prop.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +66,8 @@ pub struct Detail<'a> {
     /// cards with pictures of it) out to this many meters. `None` stops
     /// drawing the prop where the levels end.
     pub imposter: Option<f32>,
+    /// How the prop's leaves (its cutout materials) follow the seasons.
+    pub foliage: Foliage,
 }
 
 /// Detail that suits conifers of a few meters.
@@ -74,6 +81,7 @@ pub const TREES: Detail<'static> = Detail {
     ],
     ray_level: 2,
     imposter: Some(1000.0),
+    foliage: Foliage::Evergreen,
 };
 
 /// Detail that suits rocks and other solid shapes of a meter or two.
@@ -85,6 +93,7 @@ pub const ROCKS: Detail<'static> = Detail {
     ],
     ray_level: 1,
     imposter: None,
+    foliage: Foliage::None,
 };
 
 /// Detail that suits undergrowth: ferns, tussocks, small plants.
@@ -95,6 +104,7 @@ pub const PLANTS: Detail<'static> = Detail {
     ],
     ray_level: 1,
     imposter: None,
+    foliage: Foliage::Deciduous,
 };
 
 /// The meshes that draw one part of a prop, each with the distance it is
@@ -119,21 +129,58 @@ pub struct Prop {
 }
 
 /// Uploads every object of `model` (a sheet of variants) as a prop with the
-/// given detail.
+/// given detail. The textures stay 8-bit RGBA; [`upload_with`] can compress
+/// them.
 pub fn upload(
     device: &mut Device,
     renderer: &mut Renderer,
     model: &Model,
     detail: &Detail<'_>,
 ) -> Result<Vec<Prop>> {
+    upload_with(device, renderer, model, detail, &TextureOptions::uncompressed())
+}
+
+/// [`upload`], with `options` saying whether the model's textures (and the
+/// imposter's) are block-compressed and where compressed textures are
+/// cached. Each image is compressed as what its materials use it for
+/// ([`Model::image_kinds`]); `model` itself is left as it is, because
+/// imposters are baked from its uncompressed images.
+pub fn upload_with(
+    device: &mut Device,
+    renderer: &mut Renderer,
+    model: &Model,
+    detail: &Detail<'_>,
+    options: &TextureOptions,
+) -> Result<Vec<Prop>> {
+    let started = Instant::now();
+    let kinds = model.image_kinds();
+    let images: Vec<(&ImageData, TextureKind)> =
+        model.images.iter().zip(kinds).map(|(image, kind)| (&image.data, kind)).collect();
+    let compressed = options.compressed_all(&images);
     let mut textures = Vec::with_capacity(model.images.len());
-    for image in &model.images {
-        textures.push(renderer.add_texture(device, &image.data)?);
+    let (mut memory, mut rgba8_memory) = (0, 0);
+    for ((image, _), compressed) in images.iter().zip(&compressed) {
+        let image = compressed.as_ref().unwrap_or(image);
+        let (stored, rgba8) = texture_memory(image);
+        (memory, rgba8_memory) = (memory + stored, rgba8_memory + rgba8);
+        textures.push(renderer.add_texture(device, image)?);
     }
+    info!(
+        model = %model.name,
+        images = images.len(),
+        compressed = compressed.iter().flatten().count(),
+        seconds = started.elapsed().as_secs_f32(),
+        mib = (memory as f64 / MIB).round(),
+        rgba8_mib = (rgba8_memory as f64 / MIB).round(),
+        "prop textures ready"
+    );
     let materials: Vec<MaterialId> = model
         .materials
         .iter()
-        .map(|material| renderer.add_material(material.to_material(&textures)))
+        .map(|material| {
+            let foliage = if material.is_cutout() { detail.foliage } else { Foliage::None };
+            renderer.add_material(Material { foliage, ..material.to_material(&textures) })
+        })
         .collect();
     device.flush()?;
 
@@ -225,14 +272,19 @@ pub fn upload(
                 })
                 .collect();
             if let Some(imposter) = tarn_asset::bake_imposter(&sources, IMPOSTER_TILE) {
-                let base_color = renderer.add_texture(device, &imposter.base_color)?;
-                let normal = renderer.add_texture(device, &imposter.normal)?;
+                let base_color = options.compressed(&imposter.base_color, TextureKind::Color);
+                let base_color = base_color.as_ref().unwrap_or(&imposter.base_color);
+                let base_color = renderer.add_texture(device, base_color)?;
+                let normal = options.compressed(&imposter.normal, TextureKind::Normal);
+                let normal =
+                    renderer.add_texture(device, normal.as_ref().unwrap_or(&imposter.normal))?;
                 let material = renderer.add_material(Material {
                     base_color_texture: Some(base_color),
                     normal_texture: Some(normal),
                     roughness: 0.8,
                     alpha_cutoff: Some(IMPOSTER_ALPHA_CUTOFF),
                     base_color: [1.0; 4],
+                    foliage: detail.foliage,
                     ..Material::default()
                 });
                 let mesh = renderer.add_lod_mesh(device, &imposter.mesh)?;

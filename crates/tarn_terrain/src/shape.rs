@@ -32,6 +32,11 @@ const REFERENCE_SIZE: f32 = 8192.0;
 /// Peak height the vertical constants below were designed for.
 const REFERENCE_HEIGHT: f32 = 1400.0;
 
+/// How much higher than the requested peak height the mountains are raised
+/// before erosion, which wears a good part of that away again (the result
+/// is then scaled to the exact height).
+const MASSIF_HEADROOM: f32 = 1.5;
+
 /// Distance from `p` to the segment `a`-`b`, and how far along the segment
 /// (0 at `a`, 1 at `b`) the nearest point is.
 fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
@@ -195,8 +200,14 @@ impl Layout {
             * smoothstep(60.0, 1000.0, inland + 260.0 * fbm(q / 520.0, self.channel(26), 3))
             * (0.85 + 0.25 * fbm(q / 1300.0, self.channel(21), 2));
         let ridge = ridged(wq / 1500.0, self.channel(22), 6);
+        // Foothills: a broad swell around the range, so the land climbs
+        // toward the mountains instead of meeting them at a wall.
+        let swell = (-(axis / 2900.0).powi(2)).exp()
+            * foot
+            * (0.6 + 0.4 * fbm(q / 1100.0, self.channel(27), 3));
         let mut upland = vertical * foot * (20.0 + 130.0 * hills * hills + 60.0 * knolls * hills)
-            + self.relief * massif.powf(1.2) * (0.45 + 1.0 * ridge);
+            + 0.24 * self.relief * swell * (0.55 + 0.45 * hills)
+            + MASSIF_HEADROOM * self.relief * massif.powf(1.2) * (0.45 + 1.0 * ridge);
 
         // The main valley: a meandering trough along the planned river
         // course, widening into a broad flat-floored basin for the lake.
@@ -286,8 +297,8 @@ impl Layout {
                     let (x, z) = grid.world_pos(ix, iz);
                     let p = Vec2::new(x, z);
                     let alpine = smoothstep(0.25, 0.7, *height / self.relief);
-                    let crags = 14.0 * alpine * (ridged(p / 120.0, seed ^ 0x55, 3) - 0.35);
-                    let ledges = 2.6 * (ridged(p / 46.0, seed, 3) - 0.35);
+                    let crags = 22.0 * alpine * (ridged(p / 120.0, seed ^ 0x55, 3) - 0.35);
+                    let ledges = 3.4 * (ridged(p / 46.0, seed, 3) - 0.35);
                     *height += rock * (crags + ledges + 0.9 * fbm(p / 13.0, seed ^ 0x33, 2));
                 }
             }

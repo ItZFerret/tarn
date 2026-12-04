@@ -13,7 +13,12 @@ tarn_shader.workspace = true
 tarn_scene.workspace = true
 tarn_fsr.workspace = true
 bytemuck.workspace = true
+egui.workspace = true
 tracing.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Experimental: AMD FSR Radiance Caching (preview SDK). Off: its first run hung the GPU.
+radiance-cache = []

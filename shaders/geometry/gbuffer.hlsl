@@ -33,10 +33,20 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
     output.normal = transform_direction(instance.world0, instance.world1, instance.world2, vertex.normal);
     output.tangent = float4(transform_direction(instance.world0, instance.world1, instance.world2, vertex.tangent.xyz), vertex.tangent.w);
     output.uv = vertex.uv;
+    output.material = mesh.material != 0xffffffffu ? mesh.material : instance.material;
+    // Plants move in the wind. (Rays see them standing still, which only
+    // shows as their shadows not quite following.)
+    MaterialInfo material = load_material(output.material);
+    if ((material.flags & (MATERIAL_EVERGREEN | MATERIAL_DECIDUOUS)) != 0)
+    {
+        float3 root = float3(instance.world0.w, instance.world1.w, instance.world2.w);
+        float3 prev_root = float3(instance.prev_world0.w, instance.prev_world1.w, instance.prev_world2.w);
+        output.world += foliage_sway(output.world, root, g_frame.time);
+        prev_world += foliage_sway(prev_world, prev_root, g_frame.time - g_frame.delta_time);
+    }
     output.position = mul(g_frame.view_proj, float4(output.world, 1.0));
     output.clip = mul(g_frame.view_proj_no_jitter, float4(output.world, 1.0));
     output.prev_clip = mul(g_frame.prev_view_proj_no_jitter, float4(prev_world, 1.0));
-    output.material = mesh.material != 0xffffffffu ? mesh.material : instance.material;
     return output;
 }
 

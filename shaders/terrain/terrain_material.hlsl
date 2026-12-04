@@ -12,6 +12,7 @@
 
 #include "core/frame.hlsl"
 #include "core/brdf.hlsl"
+#include "core/climate.hlsl"
 
 // Textures for one kind of ground. Mirrors `LayerInfo` in landscape.rs.
 struct GroundLayer
@@ -100,6 +101,25 @@ float4 ground_texel(uint index, float2 p, float scale, GroundFilter lookup)
 #else
     return tile.SampleLevel(g_linear_wrap, p * scale, log2(max(lookup.footprint * scale * 2048.0, 1.0)));
 #endif
+}
+
+// Rock varies on scales its tiled texture cannot show: bands of strata
+// across a face, dark streaks where water runs down it, and warmer and
+// cooler stretches of mountainside. A color multiplier around 1.
+float3 rock_variation(float3 position, float region)
+{
+    // Strata follow height, bent by a slow warp so they are not level lines.
+    float warp = (terrain_fbm(position.xz / 140.0) - 0.5) * 60.0;
+    float layer = (position.y + warp) / 9.0;
+    float band = terrain_noise(float2(layer, 0.37)) * 0.65 + terrain_noise(float2(layer * 3.1, 5.3)) * 0.35;
+    float3 strata = lerp(float3(0.82, 0.83, 0.85), float3(1.18, 1.1, 0.98), band);
+    // Streaks run down the fall line: long in y, narrow across.
+    float across = dot(position.xz, float2(0.71, 0.71));
+    float streak = terrain_fbm(float2(across / 2.5, position.y / 45.0));
+    float stain = lerp(1.0, 0.62, smoothstep(0.55, 0.8, streak));
+    // Whole mountainsides: iron-warm here, cool grey there.
+    float3 tone = lerp(float3(1.08, 1.0, 0.9), float3(0.9, 0.95, 1.03), smoothstep(0.3, 0.7, region));
+    return strata * stain * tone;
 }
 
 // One kind of ground at one point.
@@ -221,7 +241,6 @@ Surface evaluate_terrain(float3 position, float3 normal, float3 geometric_normal
     float steepness = 1.0 - normal.y; // 0 level, 0.29 at 45 degrees, 0.5 at 60
     float patches = terrain_fbm(position.xz / 19.0);
     float region = terrain_fbm(position.xz / 160.0);
-    float snow_line = g_frame.terrain_params.x;
     float tree_line = g_frame.terrain_params.y;
 
     float weights[GROUND_KINDS];
@@ -242,8 +261,11 @@ Surface evaluate_terrain(float3 position, float3 normal, float3 geometric_normal
     cover_ground(weights, GROUND_SAND, beach);
     float cliff = smoothstep(0.2, 0.34, steepness + (patches - 0.5) * 0.06);
     cover_ground(weights, GROUND_CLIFF, cliff);
-    float snow = smoothstep(snow_line - 50.0, snow_line + 90.0, altitude + (region - 0.5) * 180.0);
-    cover_ground(weights, GROUND_SNOW, snow * (1.0 - smoothstep(0.26, 0.46, steepness)));
+    // Snow lies above the season's snow line (see core/climate.hlsl). The
+    // breakup mixes a large and a small scale so its edge is both lobed and
+    // ragged.
+    float snow = snow_cover(altitude, normal.y, region * 0.7 + patches * 0.3);
+    cover_ground(weights, GROUND_SNOW, snow);
 
     // --- Their textures ---
     float3 axis = pow(abs(normal), 4.0);
@@ -297,12 +319,26 @@ Surface evaluate_terrain(float3 position, float3 normal, float3 geometric_normal
             s.occlusion /= covered;
             s.roughness /= covered;
             bumps[k] /= covered;
+            s.albedo *= rock_variation(position, region);
             samples[k] = s;
         }
         else
         {
             samples[k] = sample_ground(layer, far_blend, view_distance, position.xz, filter_y);
             bumps[k] = float3(samples[k].bump.x, 0.0, -samples[k].bump.y);
+            if (k == GROUND_GRASS)
+                samples[k].albedo = seasonal_grass(samples[k].albedo, patches);
+            else if (k == GROUND_FOREST)
+                samples[k].albedo = lerp(samples[k].albedo, seasonal_grass(samples[k].albedo, patches), 0.6);
+            else if (k == GROUND_SNOW)
+            {
+                // The snow photographs have grass and soil showing through;
+                // where the season has laid it deep, keep only their relief.
+                float shade = smoothstep(0.15, 0.75, luminance(samples[k].albedo));
+                samples[k].albedo = lerp(samples[k].albedo, SNOW_ALBEDO * (0.82 + 0.18 * shade), 0.8);
+            }
+            else if (k == GROUND_SCREE)
+                samples[k].albedo *= rock_variation(position, region);
         }
         top = max(top, samples[k].height + weights[k]);
     }
@@ -344,6 +380,9 @@ Surface evaluate_terrain(float3 position, float3 normal, float3 geometric_normal
         float beyond_trees = (g_ray_mask & RAY_MASK_PROPS) != 0 ? smoothstep(canopy_distance * 0.75, canopy_distance, view_distance) : 1.0;
         float canopy = weights[GROUND_FOREST] * beyond_trees;
         float3 canopy_color = float3(0.028, 0.048, 0.02) * (0.7 + 0.6 * patches);
+        canopy_color = seasonal_foliage(canopy_color, MATERIAL_EVERGREEN, patches);
+        // Snow caught in the branches.
+        canopy_color = lerp(canopy_color, SNOW_ALBEDO * 0.7, snow * 0.55);
         albedo = lerp(albedo, canopy_color, canopy * 0.92);
         roughness = lerp(roughness, 0.9, canopy);
         bump *= 1.0 - canopy;
@@ -356,10 +395,41 @@ Surface evaluate_terrain(float3 position, float3 normal, float3 geometric_normal
     albedo *= lerp(1.0, 0.55, soaked);
     float sheen = soaked * smoothstep(-0.3, 0.05, altitude) * (1.0 - smoothstep(0.85, 0.97, wetness));
     roughness = lerp(roughness, 0.3, sheen * 0.7);
+    // Rain wets everything that is not under snow.
+    wet_surface(albedo, roughness, 1.0 - weights[GROUND_CLIFF] * 0.6, g_frame.weather.z * (1.0 - weights[GROUND_SNOW]));
+
+    // After enough rain, water stands in hollows on level ground.
+    float3 shading_normal = normalize(normal + bump);
+    float puddle = 0.0;
+    if (g_frame.weather.w > 0.0)
+    {
+        // Water runs off crests and gathers where the ground dips: compare
+        // the height here with the average a few meters around.
+        static const float REACH = 3.0;
+        float around = terrain_height(position.xz + float2(REACH, 0.0)) + terrain_height(position.xz - float2(REACH, 0.0))
+                     + terrain_height(position.xz + float2(0.0, REACH)) + terrain_height(position.xz - float2(0.0, REACH));
+        float dip = around * 0.25 - terrain_height(position.xz);
+        float hollows = terrain_fbm(position.xz / 5.0) * 0.6 + wetness * 0.3 + smoothstep(-0.02, 0.08, dip) * 0.45;
+        float threshold = 1.2 - 0.6 * g_frame.weather.w;
+        puddle = smoothstep(threshold, threshold + 0.06, hollows);
+        puddle *= 1.0 - smoothstep(0.012, 0.05, steepness);
+        puddle *= (1.0 - weights[GROUND_SNOW]) * (1.0 - weights[GROUND_CLIFF]) * smoothstep(0.6, 1.5, altitude);
+        if (puddle > 0.0)
+        {
+#ifdef MATERIAL_IMPLICIT_LOD
+            float2 ripples = rain_ripples(position.xz);
+#else
+            float2 ripples = 0.0;
+#endif
+            albedo *= lerp(1.0, 0.25, puddle);
+            roughness = lerp(roughness, 0.02, puddle);
+            shading_normal = normalize(lerp(shading_normal, normalize(float3(ripples.x, 1.0, ripples.y)), puddle));
+        }
+    }
 
     Surface s;
     s.position = position;
-    s.normal = normalize(normal + bump);
+    s.normal = shading_normal;
     s.geometric_normal = geometric_normal;
     // Small-scale shadowing in the texture darkens the surface a little.
     s.diffuse_albedo = albedo * lerp(1.0, occlusion, 0.6);

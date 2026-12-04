@@ -43,6 +43,8 @@ const MATERIAL_DOUBLE_SIDED: u32 = 2;
 const RAY_MASK_LAND: u8 = 1;
 const RAY_MASK_PROPS: u8 = 2;
 const MATERIAL_TERRAIN: u32 = 4;
+const MATERIAL_EVERGREEN: u32 = 8;
+const MATERIAL_DECIDUOUS: u32 = 16;
 
 /// Mirrors `InstanceInfo` in `shaders/core/scene.hlsl`.
 #[repr(C)]
@@ -433,6 +435,11 @@ impl GpuScene {
                             MATERIAL_TERRAIN
                         } else {
                             0
+                        }
+                        | match material.foliage {
+                            Foliage::None => 0,
+                            Foliage::Evergreen => MATERIAL_EVERGREEN,
+                            Foliage::Deciduous => MATERIAL_DECIDUOUS,
                         },
                     base_color_texture: srv(material.base_color_texture, self.white),
                     normal_texture: srv(material.normal_texture, self.flat_normal),

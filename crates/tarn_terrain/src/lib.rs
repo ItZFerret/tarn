@@ -79,6 +79,7 @@ mod desc;
 mod erosion;
 mod flow;
 mod fluvial;
+mod glacial;
 mod grid;
 mod hydrology;
 mod io;

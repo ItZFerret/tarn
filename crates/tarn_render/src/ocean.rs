@@ -166,6 +166,9 @@ pub(crate) struct OceanSystem {
     /// Whether the waves were simulated this frame (for the sea, or for
     /// the ripples on rivers and lakes).
     simulated: bool,
+    /// This frame's [`OceanConstants`], for shaders that find the sea on
+    /// their own (the reference renderer's paths through water).
+    constants_buffer: Handle<Buffer>,
 }
 
 impl OceanSystem {
@@ -248,6 +251,12 @@ impl OceanSystem {
                 blend: BlendMode::Opaque,
             },
         )?;
+        let constants_buffer = device.create_buffer(&BufferDesc::structured(
+            "ocean constants",
+            1,
+            size_of::<OceanConstants>() as u32,
+            BufferUsage::SHADER_READ,
+        ))?;
         let foam_mips = pipelines.compute_with(
             device,
             ShaderDesc::compute("water/mips.hlsl").define("FOAM_MIPS", "1"),
@@ -270,6 +279,7 @@ impl OceanSystem {
             constants: OceanConstants::default(),
             enabled: false,
             simulated: false,
+            constants_buffer,
         })
     }
 
@@ -525,8 +535,16 @@ impl OceanSystem {
             device.dispatch_2d(pipelines.get(self.foam_mips), size, size, 8);
         }
         device.read_textures(&[self.foam]);
+        device.write_buffer(self.constants_buffer, 0, bytemuck::bytes_of(&self.constants))?;
+        device.transition_buffer(self.constants_buffer, ResourceState::ShaderRead);
         device.end_scope(scope);
         Ok(())
+    }
+
+    /// Bindless index of a `StructuredBuffer<OceanConstants>` holding this
+    /// frame's waves, or `None` while they are not simulated.
+    pub(crate) fn constants_srv(&self, device: &Device) -> Option<u32> {
+        self.simulated.then(|| device.buffer_srv(self.constants_buffer))
     }
 
     /// Draws the ocean over the lit scene in `targets.scene_color`,

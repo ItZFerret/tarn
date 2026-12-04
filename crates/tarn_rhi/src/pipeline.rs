@@ -207,7 +207,7 @@ impl Device {
         }
         .map_err(|e| self.removal_or(e, &format!("creating graphics pipeline '{}'", desc.name)))?;
         set_name(&state, desc.name);
-        Ok(self.pipelines.insert(Pipeline { state }))
+        Ok(self.pipelines.insert(Pipeline { state, name: desc.name.to_owned(), pass_constants: 0 }))
     }
 
     /// Creates a compute pipeline from a compiled compute shader.
@@ -226,7 +226,23 @@ impl Device {
             unsafe { self.device.CreateComputePipelineState(&state_desc) }
                 .map_err(|e| self.removal_or(e, &format!("creating compute pipeline '{name}'")))?;
         set_name(&state, name);
-        Ok(self.pipelines.insert(Pipeline { state }))
+        Ok(self.pipelines.insert(Pipeline { state, name: name.to_owned(), pass_constants: 0 }))
+    }
+
+    /// Declares how many bytes of pass constants (register `b2`) the
+    /// pipeline's shaders read, as their reflection reports it.
+    ///
+    /// A draw or dispatch with this pipeline is then skipped, with an error
+    /// logged once, if the constants set by
+    /// [`set_pass_constants`](Device::set_pass_constants) are smaller. A
+    /// shader reading past the end of its constants reads leftover upload
+    /// memory; when what it reads are descriptor indices, the GPU faults
+    /// and the device is lost. This happens when a shader's `Pass` cbuffer
+    /// is changed on disk while a program built for the old one runs.
+    pub fn expect_pass_constants(&mut self, pipeline: Handle<Pipeline>, bytes: u32) {
+        if let Some(entry) = self.pipelines.get_mut(pipeline) {
+            entry.pass_constants = bytes;
+        }
     }
 
     /// Destroys a pipeline once no submitted frame can still be using it.

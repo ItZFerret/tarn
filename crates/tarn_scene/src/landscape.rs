@@ -93,8 +93,6 @@ pub struct Landscape {
     pub masks: Vec<[u8; 4]>,
     /// Textures for each kind of ground, indexed by [`Ground`].
     pub layers: [GroundLayer; GROUND_KINDS],
-    /// Altitude in meters above which gentle ground is covered in snow.
-    pub snow_line: f32,
     /// Altitude in meters above which grass gives way to stones.
     pub tree_line: f32,
     /// How far from the camera trees are drawn, in meters. Beyond this the

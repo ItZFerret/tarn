@@ -19,16 +19,28 @@
 //! [`Swapchain`], call [`prepare`](FrameGenerator::prepare) once per frame
 //! before presenting, and [`destroy`](FrameGenerator::destroy) it together
 //! with the swapchain.
+//!
+//! # User interface
+//!
+//! A user interface drawn into the back buffer would be interpolated along
+//! with the scene, and text and hard edges smear when they are. Draw it
+//! instead into the texture [`ui_layer`](FrameGenerator::ui_layer) returns:
+//! the swapchain then blends it over every frame it shows, rendered and
+//! generated alike, without interpolating it.
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use raw_window_handle::HasWindowHandle;
 use tarn_core::{Error, Handle, Result};
-use tarn_rhi::{Device, Swapchain, Texture};
+use tarn_rhi::{Device, Format, ResourceState, Swapchain, Texture, TextureDesc, TextureUsage};
 use tracing::{info, warn};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain4;
+use windows::core::Interface;
 
+use crate::antilag::{self, AntiLag};
 use crate::loader::Api;
 use crate::sys;
 use crate::upscaler::{check, texture_resource};
@@ -111,6 +123,14 @@ pub struct FrameGenerator {
     swapchain: *mut c_void,
     display_size: [u32; 2],
     frame_id: u64,
+    /// The texture the user interface is drawn into, once asked for.
+    ui: Option<Handle<Texture>>,
+    /// Whether [`ui_layer`](Self::ui_layer) was called since the last
+    /// [`prepare`](Self::prepare).
+    ui_drawn: bool,
+    /// The Anti-Lag 2 state this generator's swapchain was told about, and
+    /// whether it was told Anti-Lag 2 is on.
+    anti_lag: Option<(Arc<antilag::Shared>, Option<bool>)>,
     /// Whether in-between frames are generated. Can be changed at any time;
     /// takes effect with the next [`prepare`](Self::prepare).
     pub enabled: bool,
@@ -188,6 +208,9 @@ impl FrameGenerator {
             swapchain: raw,
             display_size: [width, height],
             frame_id: 0,
+            ui: None,
+            ui_drawn: false,
+            anti_lag: None,
             enabled: true,
         };
         if let Err(error) = generator.create_context(device) {
@@ -279,8 +302,125 @@ impl FrameGenerator {
         self.shared.generated.load(Ordering::Relaxed)
     }
 
+    /// The texture to draw this frame's user interface into, in place of the
+    /// back buffer: display-sized, [`Format::Rgba8Unorm`] holding
+    /// sRGB-encoded color with premultiplied alpha, like the back buffer.
+    /// Clear it to transparent and draw the interface over that, then leave
+    /// it in the [`ResourceState::ShaderRead`] state before
+    /// [`prepare`](Self::prepare).
+    ///
+    /// The swapchain blends it over every frame it shows, rendered and
+    /// generated alike (also while generation is off), so the interface is
+    /// never interpolated. It is shown only in frames whose
+    /// [`prepare`](Self::prepare) followed a call to this; skip the call in
+    /// frames without an interface.
+    pub fn ui_layer(&mut self, device: &mut Device) -> Result<Handle<Texture>> {
+        let [width, height] = self.display_size;
+        if let Some(ui) = self.ui {
+            let desc = device.texture_desc(ui);
+            if (desc.width, desc.height) == (width, height) {
+                self.ui_drawn = true;
+                return Ok(ui);
+            }
+            device.destroy_texture(ui);
+            self.ui = None;
+        }
+        let ui = device.create_texture(&TextureDesc::new_2d(
+            "frame generation UI layer",
+            width,
+            height,
+            Format::Rgba8Unorm,
+            TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+        ))?;
+        self.ui = Some(ui);
+        self.ui_drawn = true;
+        Ok(ui)
+    }
+
+    /// Hands the user interface layer to the swapchain for the frame about
+    /// to be presented, or tells it there is none.
+    fn register_ui(&mut self, device: &mut Device) -> Result<()> {
+        let ui = self.ui.filter(|_| std::mem::take(&mut self.ui_drawn));
+        let register = match ui {
+            Some(ui) => {
+                device.transition_texture(ui, ResourceState::ShaderRead);
+                sys::ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 {
+                    uiResource: texture_resource(
+                        device,
+                        ui,
+                        sys::FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
+                        false,
+                    ),
+                    // With double buffering the swapchain copies the layer
+                    // when the frame is presented, so the one texture can be
+                    // drawn again straight away.
+                    flags: sys::FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA
+                        | sys::FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING,
+                    ..Default::default()
+                }
+            }
+            None => Default::default(),
+        };
+        // SAFETY: the descriptor is live and correctly typed; the resource
+        // in it is null or a live texture in the state named, which stays
+        // alive until the swapchain has copied it (it is destroyed through
+        // the device, which waits for submitted work).
+        let code = unsafe {
+            (self.api.configure)(&raw mut self.swapchain_context, &raw const register.header)
+        };
+        check(code, "UI layer registration")
+    }
+
+    /// Lets the frame-generation swapchain take part in AMD Anti-Lag 2:
+    /// it then tells the driver which of the frames it presents are
+    /// generated. Call once, after creating both; the generator follows
+    /// [`AntiLag::update`] from then on, and keeps what it needs of
+    /// `anti_lag` until it is destroyed.
+    pub fn link_anti_lag(&mut self, anti_lag: &AntiLag) {
+        self.anti_lag = Some((Arc::clone(anti_lag.shared()), None));
+        self.sync_anti_lag();
+    }
+
+    /// Tells the swapchain whether Anti-Lag 2 is on, if that changed. The
+    /// swapchain reads this from its private data when presenting.
+    fn sync_anti_lag(&mut self) {
+        let Some((shared, told)) = &mut self.anti_lag else {
+            return;
+        };
+        let enabled = shared.enabled.load(Ordering::Acquire);
+        if *told == Some(enabled) {
+            return;
+        }
+        let data = antilag::SwapchainData { context: shared.context(), enabled };
+        // SAFETY: `self.swapchain` is the live frame-generation swapchain
+        // (it is cleared before the swapchain is released).
+        let Some(swapchain) = (unsafe { IDXGISwapChain4::from_raw_borrowed(&self.swapchain) })
+        else {
+            return;
+        };
+        // SAFETY: DXGI copies the 16 bytes of `data`. The context pointer in
+        // them stays valid while the swapchain can use it: `self.anti_lag`
+        // keeps it alive until the swapchain is gone.
+        let set = unsafe {
+            swapchain.SetPrivateData(
+                &antilag::IID_ANTI_LAG_DATA,
+                size_of::<antilag::SwapchainData>() as u32,
+                (&raw const data).cast(),
+            )
+        };
+        match set {
+            Ok(()) => *told = Some(enabled),
+            Err(error) => {
+                warn!("could not link Anti-Lag 2 to frame generation: {error}");
+                // Do not try again every frame.
+                *told = Some(enabled);
+            }
+        }
+    }
+
     /// Readies the swapchain for the frame about to be presented: call once
-    /// per frame, after rendering into the back buffer and before
+    /// per frame, after rendering into the back buffer (and the user
+    /// interface into [`ui_layer`](Self::ui_layer)) and before
     /// [`Device::submit`]. `frame` describes what was rendered; pass `None`
     /// for a frame that cannot be interpolated (one without depth and motion
     /// vectors), which is then shown without a generated frame before it.
@@ -288,6 +428,8 @@ impl FrameGenerator {
     /// Records into the device's open command list and restores its pipeline
     /// state afterwards.
     pub fn prepare(&mut self, device: &mut Device, frame: Option<&GenerationFrame>) -> Result<()> {
+        self.sync_anti_lag();
+        self.register_ui(device)?;
         let mut context = self.context();
         if context.is_null() {
             return Ok(());
@@ -366,6 +508,9 @@ impl FrameGenerator {
         // Finish what is in flight, then: generation off, its context, the
         // swapchain's context, and last the swapchain itself.
         device.flush()?;
+        if let Some(ui) = self.ui.take() {
+            device.destroy_texture(ui);
+        }
         let released = self.release_context();
         let mut code = sys::FFX_API_RETURN_OK;
         if !self.swapchain_context.is_null() {
@@ -377,6 +522,8 @@ impl FrameGenerator {
         }
         self.swapchain = ptr::null_mut();
         let destroyed = swapchain.destroy(device);
+        // The swapchain, and its use of the Anti-Lag 2 context, is gone:
+        // dropping `self` may now release that context.
         released.and(check(code, "frame generation swapchain destruction")).and(destroyed)
     }
 }
@@ -386,8 +533,10 @@ impl Drop for FrameGenerator {
         if !self.context().is_null() || !self.swapchain_context.is_null() {
             // Destroying the contexts here could run after the swapchain is
             // gone, which the SDK does not allow; leaking them is the safe
-            // thing left to do.
+            // thing left to do. The swapchain may also still be presenting
+            // with the Anti-Lag 2 context, so that is leaked too.
             warn!("an FSR frame generator was dropped without `destroy`; leaking its contexts");
+            std::mem::forget(self.anti_lag.take());
         }
     }
 }

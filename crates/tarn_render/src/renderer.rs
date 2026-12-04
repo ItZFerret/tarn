@@ -12,12 +12,19 @@ use tracing::{info, warn};
 use crate::clouds::CloudSystem;
 use crate::frame::*;
 use crate::landscape::{LandscapeConstants, LandscapeSystem};
+use crate::lens::{Lens, LensInputs};
+use crate::local_lights::LocalLights;
 use crate::ocean::OceanSystem;
+use crate::overlay::Overlay;
 use crate::pipelines::{PipelineId, Pipelines, RasterDesc};
 use crate::post::{AutoExposure, Post};
+#[cfg(feature = "radiance-cache")]
+use crate::radiance_cache::RadianceCachePasses;
+use crate::ray_regeneration::RayRegeneration;
 use crate::scene::GpuScene;
 use crate::sky::Sky;
 use crate::targets::Targets;
+use crate::weather::WeatherPasses;
 
 /// Where the renderer finds its shaders and how large its output is.
 #[derive(Clone, Debug)]
@@ -136,6 +143,134 @@ pub struct RenderSettings {
     pub sharpness: f32,
     /// What to display.
     pub debug_view: DebugView,
+    /// Samples along each view ray through fog; 0 turns fog off. More
+    /// samples mean less noise in thin light shafts.
+    pub fog_steps: u32,
+    /// Whether fog is shadowed by the scene (light shafts), at the cost of a
+    /// ray per fog sample.
+    pub fog_shadows: bool,
+    /// Whether falling rain and snow are drawn.
+    pub precipitation: bool,
+    /// Whether grass grows on the landscape near the camera.
+    pub grass: bool,
+    /// Denoise the hybrid integrator with AMD FSR Ray Regeneration instead
+    /// of Tarn's own denoiser, where the driver and GPU support it. Falls
+    /// back to Tarn's denoiser (with a warning) where they do not.
+    pub ray_regeneration: bool,
+    /// Let the hybrid and path-traced integrators end their paths early and
+    /// look up the rest of the light in AMD FSR Radiance Caching: a small
+    /// neural network that learns the scene's lighting while it runs, from a
+    /// few longer paths traced each frame. It replaces the reprojection of
+    /// last frame's light (hybrid) and shortens paths (path-traced), at
+    /// some GPU time and a few hundred megabytes of memory. Needs the FSR
+    /// DLLs and a DirectX 12 GPU with shader model 6.6; falls back to
+    /// lighting without it (with a warning) where they are missing.
+    /// Experimental: exists only with the `radiance-cache` feature.
+    #[cfg(feature = "radiance-cache")]
+    pub radiance_cache: bool,
+    /// Motion blur, as the fraction of the frame time the virtual shutter
+    /// is open (0 = off, 0.5 = a film camera's 180° shutter).
+    pub motion_blur: f32,
+    /// Depth of field, or `None` for everything in focus.
+    pub depth_of_field: Option<DepthOfField>,
+    /// How bright an HDR display is driven. Used when the output texture is
+    /// HDR10 ([`Format::R10G10B10A2Unorm`](tarn_rhi::Format)); ignored for SDR.
+    pub hdr: HdrOutput,
+}
+
+/// Brightness of HDR output, for [`RenderSettings::hdr`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrOutput {
+    /// Nits for a white page (an exposed value of 1): what SDR white would
+    /// be. 200 suits a dim room; raise it in a bright one.
+    pub paper_white: f32,
+    /// The display's peak brightness in nits. The brightest highlights
+    /// (the sun, glints on water) roll off toward this. Set it from
+    /// [`DisplayInfo::max_luminance`](tarn_rhi::DisplayInfo::max_luminance).
+    pub peak: f32,
+}
+
+impl Default for HdrOutput {
+    fn default() -> Self {
+        Self { paper_white: 200.0, peak: 1000.0 }
+    }
+}
+
+/// A bundle of settings that trades image quality for speed; see
+/// [`RenderSettings::with_preset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Preset {
+    /// For integrated and older GPUs: FSR Performance, no grass, fog without
+    /// light shafts.
+    Low,
+    /// FSR Balanced, everything on.
+    Medium,
+    /// FSR Quality, everything on. The defaults.
+    High,
+    /// The path-traced integrator with three bounces, FSR anti-aliasing at
+    /// native resolution, finer fog.
+    Ultra,
+}
+
+impl Preset {
+    /// Every preset, from fastest to best looking.
+    pub const ALL: [Preset; 4] = [Preset::Low, Preset::Medium, Preset::High, Preset::Ultra];
+
+    /// The preset called `name` ("low", "medium", "high" or "ultra").
+    pub fn from_name(name: &str) -> Option<Preset> {
+        Self::ALL.into_iter().find(|preset| preset.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The preset's name in lower case.
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Low => "low",
+            Preset::Medium => "medium",
+            Preset::High => "high",
+            Preset::Ultra => "ultra",
+        }
+    }
+}
+
+impl RenderSettings {
+    /// These settings with the ones that cost GPU time set for `preset`.
+    /// Exposure, color, debug views and lens settings are kept.
+    pub fn with_preset(self, preset: Preset) -> Self {
+        let (lighting, quality, fog_steps, fog_shadows, grass) = match preset {
+            Preset::Low => (LightingMode::Hybrid, Quality::Performance, 8, false, false),
+            Preset::Medium => (LightingMode::Hybrid, Quality::Balanced, 12, true, true),
+            Preset::High => (LightingMode::Hybrid, Quality::Quality, 16, true, true),
+            Preset::Ultra => (LightingMode::PathTraced, Quality::NativeAa, 24, true, true),
+        };
+        Self {
+            lighting,
+            upscaling: Upscaling::Fsr(quality),
+            path_bounces: 3,
+            fog_steps,
+            fog_shadows,
+            grass,
+            ..self
+        }
+    }
+}
+
+/// A camera lens's focus, for [`RenderSettings::depth_of_field`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthOfField {
+    /// Distance to the plane in focus, in meters.
+    pub focus_distance: f32,
+    /// Aperture as an f-number: smaller is a wider lens opening and a
+    /// shallower depth of field. f/2.8 blurs the background strongly.
+    pub f_number: f32,
+    /// Focal length of the lens in millimeters, for a 36 mm wide sensor.
+    /// Longer lenses blur more at the same f-number.
+    pub focal_length: f32,
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self { focus_distance: 10.0, f_number: 2.8, focal_length: 50.0 }
+    }
 }
 
 impl Default for RenderSettings {
@@ -153,6 +288,16 @@ impl Default for RenderSettings {
             upscaling: Upscaling::default(),
             sharpness: 0.0,
             debug_view: DebugView::None,
+            fog_steps: 16,
+            fog_shadows: true,
+            precipitation: true,
+            grass: true,
+            ray_regeneration: false,
+            #[cfg(feature = "radiance-cache")]
+            radiance_cache: false,
+            motion_blur: 0.5,
+            depth_of_field: None,
+            hdr: HdrOutput::default(),
         }
     }
 }
@@ -164,6 +309,12 @@ struct PreviousView {
     camera_position: Vec3,
     jitter: [f32; 2],
 }
+
+/// Sun elevation, in degrees, below which the moon becomes the key light.
+const MOON_TAKES_OVER: f32 = -9.0;
+/// Color of moonlight: sunlight reflected by grey rock, shown slightly blue
+/// the way night vision sees it.
+const MOONLIGHT: Vec3 = Vec3::new(0.82, 0.9, 1.0);
 
 /// The exposure FSR is told colors were stored with is relative to this one
 /// (EV100 12), which keeps the numbers it works with near 1.
@@ -225,12 +376,24 @@ pub struct Renderer {
 
     gbuffer: PipelineId,
     gbuffer_double_sided: PipelineId,
+    grass: PipelineId,
     sky_motion: PipelineId,
     pub(crate) trace: PipelineId,
     pub(crate) temporal: PipelineId,
     pub(crate) atrous: PipelineId,
     pub(crate) composite: PipelineId,
     pub(crate) path_trace: PipelineId,
+    /// AMD FSR Ray Regeneration, the optional replacement for Tarn's denoiser.
+    pub(crate) ray_regeneration: RayRegeneration,
+    /// AMD FSR Radiance Caching, the optional end of the real-time paths.
+    #[cfg(feature = "radiance-cache")]
+    pub(crate) radiance_cache: RadianceCachePasses,
+    weather: WeatherPasses,
+    lens: Lens,
+    overlay: Overlay,
+    pub(crate) local_lights: LocalLights,
+    /// The last frame before tone mapping and the factor to nits.
+    last_hdr: Option<(Handle<Texture>, f32)>,
 
     /// Settings that can be changed between frames.
     pub settings: RenderSettings,
@@ -254,6 +417,10 @@ impl Renderer {
         };
         let gbuffer = pipelines.raster(device, gbuffer_desc(CullMode::Back))?;
         let gbuffer_double_sided = pipelines.raster(device, gbuffer_desc(CullMode::None))?;
+        let grass = pipelines.raster(
+            device,
+            RasterDesc { shader: "terrain/grass.hlsl".into(), ..gbuffer_desc(CullMode::None) },
+        )?;
         let sky_motion = pipelines.raster(
             device,
             RasterDesc {
@@ -271,6 +438,9 @@ impl Renderer {
         let atrous = pipelines.compute(device, "denoise/atrous.hlsl")?;
         let composite = pipelines.compute(device, "lighting/composite.hlsl")?;
         let path_trace = pipelines.compute(device, "reference/path_trace.hlsl")?;
+        let ray_regeneration = RayRegeneration::new(device, &mut pipelines)?;
+        #[cfg(feature = "radiance-cache")]
+        let radiance_cache = RadianceCachePasses::new(device, &mut pipelines)?;
         let post = Post::new(device, &mut pipelines, desc.width.max(1), desc.height.max(1))?;
 
         let sky = Sky::new(device, &mut pipelines)?;
@@ -278,6 +448,10 @@ impl Renderer {
             CloudSystem::new(device, &mut pipelines, desc.width.max(1), desc.height.max(1))?;
 
         let ocean = OceanSystem::new(device, &mut pipelines)?;
+        let weather = WeatherPasses::new(device, &mut pipelines)?;
+        let lens = Lens::new(device, &mut pipelines)?;
+        let overlay = Overlay::new(device, &mut pipelines)?;
+        let local_lights = LocalLights::new(device, &mut pipelines)?;
 
         Ok(Self {
             pipelines,
@@ -300,16 +474,93 @@ impl Renderer {
             reference_key: None,
             gbuffer,
             gbuffer_double_sided,
+            grass,
             sky_motion,
             trace,
             temporal,
             atrous,
             composite,
             path_trace,
+            ray_regeneration,
+            #[cfg(feature = "radiance-cache")]
+            radiance_cache,
+            weather,
+            lens,
+            overlay,
+            local_lights,
+            last_hdr: None,
             post,
             settings: RenderSettings::default(),
             environment: Environment::default(),
         })
+    }
+
+    /// The last rendered frame before bloom and tone mapping, at display
+    /// resolution (an `Rgba16Float` texture), and the factor that turns its
+    /// values into luminance in nits (cd/m²). Read it with
+    /// [`Device::read_texture`] after [`render`](Self::render) to save an
+    /// HDR image. `None` before the first frame.
+    pub fn hdr_frame(&self) -> Option<(Handle<Texture>, f32)> {
+        self.last_hdr
+    }
+
+    /// Replaces the local lights (lamps, lanterns, fires) with `lights`.
+    /// Call it again whenever one moves or changes; it is cheap for a few
+    /// hundred lights.
+    pub fn set_lights(&mut self, device: &mut Device, lights: &[Light]) -> Result<()> {
+        self.local_lights.set(device, lights)
+    }
+
+    /// Draws an [`egui`] user interface over `output` (the texture just
+    /// passed to [`render`](Self::render)): `primitives` and `textures` as
+    /// `egui::Context::tessellate` and `egui::FullOutput::textures_delta`
+    /// give them, at `pixels_per_point` pixels per egui point. Leaves
+    /// `output` ready to present. On an HDR10 output, white UI is shown at
+    /// [`HdrOutput::paper_white`].
+    pub fn render_overlay(
+        &mut self,
+        device: &mut Device,
+        output: Handle<Texture>,
+        primitives: &[egui::ClippedPrimitive],
+        textures: &egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) -> Result<()> {
+        self.overlay.paint(
+            device,
+            &self.pipelines,
+            output,
+            (primitives, textures, pixels_per_point),
+            self.settings.hdr,
+            false,
+        )
+    }
+
+    /// Draws an [`egui`] user interface into `layer`, a texture of its own,
+    /// instead of over the frame: as [`render_overlay`](Self::render_overlay)
+    /// does, but `layer` is cleared to transparent first and left in the
+    /// [`ResourceState::ShaderRead`](tarn_rhi::ResourceState::ShaderRead)
+    /// state, holding sRGB-encoded color with premultiplied alpha.
+    ///
+    /// This is for frame generation: draw into
+    /// [`FrameGenerator::ui_layer`](tarn_fsr::FrameGenerator::ui_layer), and
+    /// the frame-generation swapchain blends the interface over every frame
+    /// it shows instead of interpolating it with the scene.
+    pub fn render_overlay_layer(
+        &mut self,
+        device: &mut Device,
+        layer: Handle<Texture>,
+        primitives: &[egui::ClippedPrimitive],
+        textures: &egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) -> Result<()> {
+        self.overlay.paint(
+            device,
+            &self.pipelines,
+            layer,
+            (primitives, textures, pixels_per_point),
+            self.settings.hdr,
+            true,
+        )
     }
 
     /// Changes the output size. Render targets are recreated at the start
@@ -355,6 +606,9 @@ impl Renderer {
         // The GPU may still be using what is about to be replaced.
         device.flush()?;
         self.upscaler = None;
+        self.ray_regeneration.release();
+        #[cfg(feature = "radiance-cache")]
+        self.radiance_cache.release(device);
         if let Some(texture) = self.upscaled.take() {
             device.destroy_texture(texture);
         }
@@ -589,7 +843,23 @@ impl Renderer {
         });
         let exposure =
             exposure_from_ev100(self.post.exposure_ev(device, &self.settings, view.delta_time)?);
-        let sun = &self.environment.sun;
+        let environment = &self.environment;
+        let sun = &environment.sun;
+        let moon = &environment.moon;
+        // The key light, the one that casts shadows: the sun, or once it
+        // is well below the horizon, the moon. (By then the sun's light is
+        // gone from the sky, so the switch is not seen.)
+        let moonlit = sun.elevation < MOON_TAKES_OVER.to_radians();
+        let (key_direction, key_illuminance, key_radius) = if moonlit {
+            let illuminance = MOONLIGHT * moon.full_illuminance * moon.brightness();
+            (moon.direction(), illuminance, moon.angular_radius)
+        } else {
+            (sun.direction(), sun.color * sun.illuminance, sun.angular_radius)
+        };
+        let moon_solid_angle = std::f32::consts::TAU * (1.0 - moon.angular_radius.cos());
+        let surfaces = &environment.surfaces;
+        let precipitation = &environment.precipitation;
+        let fog = &environment.fog;
         let ocean = self.environment.ocean;
         let landscape = self
             .landscape
@@ -606,6 +876,7 @@ impl Renderer {
             view.delta_time,
         );
         let [instance_buffer, mesh_buffer, material_buffer] = self.scene.table_indices(device);
+        let (light_buffer, light_count) = self.local_lights.constants(device);
         let constants = FrameConstants {
             view_proj,
             inv_view_proj: view_proj.inverse(),
@@ -617,8 +888,8 @@ impl Renderer {
             inv_proj: proj.inverse(),
             camera_position: camera.position.extend(camera.near),
             prev_camera_position: previous.camera_position.extend(0.0),
-            sun_direction: sun.direction().extend(sun.angular_radius.cos()),
-            sun_illuminance: (sun.color * sun.illuminance).extend(sun.angular_radius),
+            sun_direction: key_direction.extend(key_radius.cos()),
+            sun_illuminance: key_illuminance.extend(key_radius),
             render_size: size_vector(width, height),
             display_size: size_vector(display_width, display_height),
             jitter: vec4(jitter[0], jitter[1], previous.jitter[0], previous.jitter[1]),
@@ -651,11 +922,40 @@ impl Renderer {
             cloud_layer: cloud_constants.layer,
             cloud_wind: cloud_constants.wind,
             cloud_shadow: cloud_constants.shadow,
-            ocean: vec4(ocean.sea_level, f32::from(u8::from(ocean.enabled)), 0.0, 0.0),
+            ocean: vec4(
+                ocean.sea_level,
+                f32::from(u8::from(ocean.enabled)),
+                // Exact as a float: bindless indices are far below 2^24.
+                self.ocean.constants_srv(device).map_or(-1.0, |index| index as f32),
+                0.0,
+            ),
             water_absorption: ocean.absorption.extend(0.0),
             water_scatter: ocean.scatter.extend(0.0),
             terrain_extent: landscape.extent,
             terrain_params: landscape.params,
+            moon_direction: moon.direction().extend(moon.angular_radius.cos()),
+            moon_radiance: (MOONLIGHT * moon.full_illuminance / moon_solid_angle)
+                .extend(moon.phase),
+            celestial: sun.direction().extend(f32::from(u8::from(moonlit))),
+            night_sky: vec4(
+                environment.night_sky.star_brightness,
+                environment.night_sky.rotation,
+                environment.night_sky.latitude,
+                precipitation.lightning,
+            ),
+            season: vec4(surfaces.greenness, surfaces.autumn, surfaces.snow, surfaces.snow_line),
+            weather: vec4(
+                precipitation.rain,
+                precipitation.snow,
+                surfaces.wetness,
+                surfaces.puddles,
+            ),
+            fog: vec4(fog.density, fog.base, fog.thickness.max(1.0), 0.0),
+            wind: precipitation.wind.extend(0.0).extend(0.0),
+            inland_water_level: landscape.water_level,
+            light_buffer,
+            light_count,
+            _pad: 0,
         };
         device.set_frame_constants(&constants)?;
         self.sky.update(device, &self.pipelines, atmosphere)?;
@@ -674,7 +974,7 @@ impl Renderer {
                 self.gbuffer_pass(device);
                 let clouds =
                     self.clouds.render(device, &self.pipelines, Some(self.targets.depth))?;
-                self.hybrid_lighting(device, clouds)?;
+                self.hybrid_lighting(device, clouds, &constants)?;
                 self.ocean.render(
                     device,
                     &self.pipelines,
@@ -682,6 +982,24 @@ impl Renderer {
                     clouds,
                     (&ocean, inland_water),
                 )?;
+                if self.environment.fog.density > 0.0 && self.settings.fog_steps > 0 {
+                    self.weather.fog(
+                        device,
+                        &self.pipelines,
+                        [self.targets.depth, self.targets.scene_color],
+                        self.settings.fog_steps,
+                        self.settings.fog_shadows,
+                    )?;
+                }
+                // (Waves reach a meter or two above sea level.)
+                let near_sea = ocean.enabled && camera.position.y < ocean.sea_level + 2.0;
+                if near_sea || inland_water.is_some() {
+                    self.weather.underwater(
+                        device,
+                        &self.pipelines,
+                        [self.targets.depth, self.targets.scene_color],
+                    )?;
+                }
                 // Already multiplied by the exposure when it was stored.
                 (self.targets.scene_color, 1.0)
             }
@@ -730,6 +1048,20 @@ impl Renderer {
             self.upscale_reset = false;
             hdr = upscaled;
         }
+        // (Not over the reference renderer's running average, which would
+        // keep every frame's drops.)
+        let falling = self.environment.precipitation.rain + self.environment.precipitation.snow;
+        if self.settings.precipitation
+            && falling > 0.0
+            && self.settings.lighting != LightingMode::Reference
+        {
+            self.weather.precipitation(device, &self.pipelines, [self.targets.depth, hdr])?;
+        }
+        if self.settings.lighting != LightingMode::Reference {
+            let inputs = LensInputs { depth: self.targets.depth, motion: self.targets.motion };
+            hdr = self.lens.apply(device, &self.pipelines, &self.settings, hdr, &inputs)?;
+        }
+        self.last_hdr = Some((hdr, remaining_exposure / exposure));
         self.post.run(device, &self.pipelines, &self.settings, hdr, remaining_exposure, output)?;
 
         self.previous =
@@ -758,6 +1090,16 @@ impl Renderer {
                 device.bind_index_buffer(mesh.indices);
                 device.draw_indexed(mesh.index_count, 0, batch.count);
             }
+        }
+        if self.settings.grass && self.landscape.is_some() {
+            // See shaders/terrain/grass.hlsl: a square of tiles 4 m across
+            // reaching past the grass's 30 m range, with up to 3072 blades
+            // (192 per square meter) in each, of 15 vertices each.
+            const TILES_ACROSS: u32 = 17;
+            const BLADES_PER_TILE: u32 = 3072;
+            device.bind_pipeline(self.pipelines.get(self.grass));
+            device.set_root_constants(&[TILES_ACROSS, BLADES_PER_TILE]);
+            device.draw(BLADES_PER_TILE * 15, TILES_ACROSS * TILES_ACROSS);
         }
         // Motion vectors for the pixels nothing was drawn to.
         device.bind_render_targets(

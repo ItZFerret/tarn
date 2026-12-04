@@ -1,4 +1,9 @@
 //! Post-processing: bloom, automatic exposure and the tone map.
+//!
+//! The tone map writes whatever the output texture holds: sRGB-encoded SDR
+//! for an 8-bit texture, or HDR10 (Rec. 2020, PQ) for a
+//! [`Format::R10G10B10A2Unorm`] one, such as an HDR swapchain's back buffer
+//! (see [`Swapchain::set_hdr`](tarn_rhi::Swapchain::set_hdr)).
 
 use bytemuck::{Pod, Zeroable};
 use tarn_core::{Handle, Result};
@@ -10,6 +15,9 @@ use crate::renderer::RenderSettings;
 
 /// Number of halvings in the bloom blur.
 const BLOOM_LEVELS: usize = 6;
+/// Exposure value (EV100) around dusk, below which auto exposure stops
+/// making up the whole difference in brightness.
+const DARK_ADAPTATION_EV: f32 = 5.0;
 
 /// How automatic exposure behaves.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,7 +37,7 @@ pub struct AutoExposure {
 
 impl Default for AutoExposure {
     fn default() -> Self {
-        Self { enabled: true, min_ev: 7.0, max_ev: 16.5, speed: 1.6, compensation: 0.0 }
+        Self { enabled: true, min_ev: -4.0, max_ev: 16.5, speed: 1.6, compensation: 0.0 }
     }
 }
 
@@ -53,6 +61,7 @@ pub(crate) struct Post {
     upsample: PipelineId,
     meter_pipeline: PipelineId,
     tonemap: PipelineId,
+    tonemap_hdr: PipelineId,
 }
 
 impl Post {
@@ -70,6 +79,9 @@ impl Post {
         let meter_pipeline = pipelines.compute(device, "post/meter.hlsl")?;
         let tonemap = pipelines
             .raster(device, RasterDesc::fullscreen("post/tonemap.hlsl", Format::Rgba8Unorm))?;
+        let mut hdr_desc = RasterDesc::fullscreen("post/tonemap.hlsl", Format::R10G10B10A2Unorm);
+        hdr_desc.defines.push(("TONEMAP_HDR".into(), "1".into()));
+        let tonemap_hdr = pipelines.raster(device, hdr_desc)?;
         let meter = device.create_buffer(&BufferDesc::structured(
             "exposure meter",
             1,
@@ -95,6 +107,7 @@ impl Post {
             upsample,
             meter_pipeline,
             tonemap,
+            tonemap_hdr,
         };
         post.resize(device, width, height)?;
         Ok(post)
@@ -152,6 +165,12 @@ impl Post {
                 // The exposure that renders the average luminance as middle
                 // gray, in photographic terms: EV100 = log2(L * 100 / 12.5).
                 target = (nits * 8.0).log2() - auto.compensation;
+                // Eyes never adapt fully to the dark, and a night scene
+                // exposed like a day one looks like day: below dusk
+                // levels only part of the difference is made up.
+                if target < DARK_ADAPTATION_EV {
+                    target = DARK_ADAPTATION_EV + (target - DARK_ADAPTATION_EV) * 0.7;
+                }
             }
         }
         let target = target.clamp(auto.min_ev, auto.max_ev);
@@ -285,8 +304,13 @@ impl Post {
             contrast: f32,
             bloom_strength: f32,
             exposure: f32,
+            paper_white: f32,
+            peak: f32,
+            _pad2: [f32; 2],
         }
         let scope = device.begin_scope("Tonemap");
+        let hdr_output = device.texture_desc(output).format == Format::R10G10B10A2Unorm;
+        let pipeline = if hdr_output { self.tonemap_hdr } else { self.tonemap };
         let debugging = settings.debug_view != crate::DebugView::None;
         device.read_textures(&[hdr, bloom]);
         device.bind_render_targets(&[ColorTarget::load(output)], None);
@@ -299,8 +323,11 @@ impl Post {
             contrast: settings.contrast,
             bloom_strength: if debugging { 0.0 } else { settings.bloom },
             exposure,
+            paper_white: settings.hdr.paper_white.max(1.0),
+            peak: settings.hdr.peak.max(settings.hdr.paper_white),
+            _pad2: [0.0; 2],
         })?;
-        device.bind_pipeline(pipelines.get(self.tonemap));
+        device.bind_pipeline(pipelines.get(pipeline));
         device.draw(3, 1);
         device.transition_texture(output, ResourceState::Present);
         device.end_scope(scope);

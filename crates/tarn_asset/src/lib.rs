@@ -6,6 +6,8 @@
 //! | [`load_image`] | One PNG, JPEG, OpenEXR or Radiance HDR file as an RGBA8 [`ImageData`] |
 //! | [`pack_orm`] | Separate occlusion / roughness / metallic maps as one packed ORM texture |
 //! | [`apply_alpha`] | A separate opacity map into the alpha channel of a color texture |
+//! | [`block_compress`] | An RGBA8 texture with its mip chain into BC7 or BC5 |
+//! | [`TextureOptions`] | Whether loaders compress textures, through a [`TextureCache`] on disk |
 //!
 //! Everything here is plain CPU work with no GPU dependency. The results are
 //! handed to the renderer, which uploads them and returns ids.
@@ -55,6 +57,7 @@
 //! [`Format::Rgba8Unorm`]: tarn_rhi::Format::Rgba8Unorm
 
 mod accessor;
+mod compress;
 mod gltf_import;
 mod imposter;
 mod lod;
@@ -62,17 +65,20 @@ mod model;
 #[cfg(test)]
 mod test_util;
 mod texture;
+mod texture_cache;
 mod uri;
 
 use std::fmt::Display;
 use std::path::Path;
 
+pub use compress::{TextureKind, block_compress};
 pub use gltf_import::load_gltf;
 pub use imposter::{IMPOSTER_ALPHA_CUTOFF, Imposter, ImposterSource, bake_imposter};
 pub use lod::{simplify, thin_cards};
 pub use model::{MergedMesh, Model, ModelImage, ModelMaterial, ModelObject, ModelPart};
 use tarn_core::Error;
 pub use texture::{apply_alpha, load_image, pack_orm, preserve_alpha_coverage};
+pub use texture_cache::{CacheKey, TextureCache, TextureOptions};
 
 /// An [`Error::Asset`] that names the file it is about.
 pub(crate) fn asset_error(path: &Path, message: impl Display) -> Error {

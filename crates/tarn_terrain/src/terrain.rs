@@ -7,7 +7,7 @@ use crate::lake::Lake;
 use crate::masks::{self, MaskInputs};
 use crate::river::River;
 use crate::shape::Layout;
-use crate::{erosion, fluvial, hydrology};
+use crate::{erosion, fluvial, glacial, hydrology};
 use glam::Vec3;
 
 /// A generated landscape: ground heights, inland water and material masks
@@ -95,27 +95,38 @@ impl Terrain {
         // Stages 1 and 2 run on coarser grids first: a river system spans
         // the whole map, and a coarse grid lets erosion reach across it in
         // few passes. Each finer grid then adds detail and sharpens it.
-        let coarse = n.min(512);
-        let medium = n.min(1024);
+        let coarse = n.min(256);
         let passes = desc.fluvial_iterations;
-        let polish = if medium > coarse { passes / 5 } else { 0 };
+        let polish = passes / 5;
 
         // On the coarsest grid the land starts flat at sea level and is
-        // raised toward the base landform while rivers cut into it.
+        // raised toward the base landform while rivers cut into it. The
+        // grid is coarse enough that many passes are cheap, which is what
+        // lets valleys eat their way back into the heart of the range.
         progress("base landform");
         let mut grid = Grid::new(coarse, world);
         let base = layout.base_heights(grid);
-        let growth = (passes - polish).max(1) as f32;
+        let growth = (UPLIFT_PASSES_PER_ITERATION * passes).max(1) as f32;
         let uplift: Vec<f32> = base.iter().map(|&h| h.max(SEA_LEVEL) / growth).collect();
         let mut heights: Vec<f32> = base.iter().map(|&h| h.min(SEA_LEVEL)).collect();
         progress("fluvial erosion");
         let talus = layout.talus_map(grid, &base, desc.talus_angle);
         fluvial::erode(&mut heights, Some(&uplift), grid, &talus, growth as u32);
-        if medium > coarse {
-            heights = refine(&layout, &heights, grid, medium);
-            grid = Grid::new(medium, world);
+        let ela = desc.glacier_line * desc.max_height;
+        // Each finer grid adds detail, lets rivers sharpen it, and (on the
+        // first two) lets glaciers rework the high ground.
+        for (step, size) in [512usize, 1024].into_iter().enumerate() {
+            if grid.n >= n.min(size) {
+                break;
+            }
+            heights = refine(&layout, &heights, grid, n.min(size));
+            grid = Grid::new(n.min(size), world);
             let talus = layout.talus_map(grid, &heights, desc.talus_angle);
             fluvial::erode(&mut heights, None, grid, &talus, polish);
+            if step == 0 {
+                progress("glacial erosion");
+                glacial::carve(&mut heights, grid, ela, desc.glaciation, 5);
+            }
         }
         if grid.n != n {
             heights = refine(&layout, &heights, grid, n);
@@ -241,6 +252,9 @@ impl Terrain {
         }
     }
 }
+
+/// Uplift passes on the coarsest grid per [`TerrainDesc::fluvial_iterations`].
+const UPLIFT_PASSES_PER_ITERATION: u32 = 4;
 
 /// Moves a height field to a finer grid and adds the detail the coarser
 /// grid could not hold.

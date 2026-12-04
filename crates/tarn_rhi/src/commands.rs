@@ -193,6 +193,7 @@ impl Device {
     /// Sets the pass constants (`b2`), replacing the previous ones.
     pub fn set_pass_constants<T: bytemuck::NoUninit>(&mut self, constants: &T) -> Result<()> {
         self.pass_constants = self.upload_constants(bytemuck::bytes_of(constants))?;
+        self.pass_constants_len = size_of::<T>() as u32;
         // SAFETY: the address refers to upload memory that lives for the frame.
         unsafe {
             self.list.SetGraphicsRootConstantBufferView(2, self.pass_constants);
@@ -284,17 +285,62 @@ impl Device {
         }
     }
 
+    /// Limits drawing to a rectangle of the render target, in pixels, until
+    /// the next [`set_viewport`](Device::set_viewport) or
+    /// [`bind_render_targets`](Device::bind_render_targets).
+    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let scissor = RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + width) as i32,
+            bottom: (y + height) as i32,
+        };
+        // SAFETY: plain state-setting call on the open list.
+        unsafe { self.list.RSSetScissorRects(&[scissor]) };
+    }
+
     /// Selects the pipeline used by the following draws.
     pub fn bind_pipeline(&mut self, pipeline: Handle<Pipeline>) {
         let entry =
             self.pipelines.get(pipeline).expect("pipeline handle is stale or was never valid");
         // SAFETY: the pipeline is live.
         unsafe { self.list.SetPipelineState(&entry.state) };
+        self.bound_pipeline = Some(pipeline);
+    }
+
+    /// Whether the bound pipeline's shaders get all the pass constants they
+    /// read (see [`expect_pass_constants`](Device::expect_pass_constants)).
+    /// Logs an error the first time a pipeline does not.
+    fn pass_constants_fit(&mut self) -> bool {
+        let Some(pipeline) = self.bound_pipeline else {
+            return true;
+        };
+        let Some(entry) = self.pipelines.get(pipeline) else {
+            return true;
+        };
+        // Constant buffers are read in 16-byte registers; a struct whose
+        // last register is only partly filled is still complete.
+        let given = self.pass_constants_len.next_multiple_of(16);
+        if entry.pass_constants <= given {
+            return true;
+        }
+        if self.reported_pipelines.insert(pipeline) {
+            tracing::error!(
+                pipeline = %entry.name,
+                shader_reads = entry.pass_constants,
+                program_sets = self.pass_constants_len,
+                "skipping a pass: its shader reads more pass constants than the program sets                  (the shader on disk is newer than this build; rebuild)"
+            );
+        }
+        false
     }
 
     /// Draws `vertices` vertices, `instances` times. Shaders fetch vertex data
     /// themselves, indexed by `SV_VertexID` and `SV_InstanceID`.
     pub fn draw(&mut self, vertices: u32, instances: u32) {
+        if !self.pass_constants_fit() {
+            return;
+        }
         // SAFETY: plain draw on the open list.
         unsafe { self.list.DrawInstanced(vertices, instances, 0, 0) };
     }
@@ -316,6 +362,9 @@ impl Device {
     /// Draws `indices` indices starting at `first_index` of the bound index
     /// buffer, `instances` times. `SV_VertexID` is the index value itself.
     pub fn draw_indexed(&mut self, indices: u32, first_index: u32, instances: u32) {
+        if !self.pass_constants_fit() {
+            return;
+        }
         // SAFETY: plain draw on the open list.
         unsafe { self.list.DrawIndexedInstanced(indices, instances, first_index, 0, 0) };
     }
@@ -327,6 +376,9 @@ impl Device {
     /// Runs a compute pipeline over `groups` thread groups.
     pub fn dispatch(&mut self, pipeline: Handle<Pipeline>, groups: [u32; 3]) {
         self.bind_pipeline(pipeline);
+        if !self.pass_constants_fit() {
+            return;
+        }
         // SAFETY: plain dispatch on the open list.
         unsafe { self.list.Dispatch(groups[0].max(1), groups[1].max(1), groups[2].max(1)) };
     }
