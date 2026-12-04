@@ -73,9 +73,8 @@ records which pieces were checked how.
   ripples**: a 128 m wave-equation window follows the camera; R or
   `water.stones` throws stones. The simulation is verified by difference
   images at the impact point, but in clear shallow water the rings are faint
-  next to the caustics. **No waterfalls**: the hydrology deliberately trims
-  reaches steeper than about 22° (`trim_headwater`), so the generated world
-  has no falls to put them on.
+  next to the caustics. Waterfalls came later the same day, with the
+  volcanic island (below).
 - **M9.** FSR Radiance Caching was integrated, hung the GPU on its first run,
   and is now compiled out behind the off-by-default `radiance-cache` cargo
   feature. Treat it as broken until proven otherwise.
@@ -90,6 +89,116 @@ records which pieces were checked how.
   shader. **Not built:** texture streaming. `cargo xtask check` cannot run in
   full because clippy is not installed (`rustup component add clippy`);
   formatting, tests and the documentation build are clean.
+
+## Volcanic island (2026-12-04, afternoon)
+
+At the user's request: a new terrain "reminiscent of Hawaii with waterfalls
+and river systems and a beautiful ocean", then "smoke from the volcano" and
+"lava and lava bursts". `--set app.scene=volcanic`.
+
+- **Terrain** (`tarn_terrain`, `Landform::Volcanic`,
+  `TerrainDesc::volcanic_island`): an old shield with a summit plateau,
+  windward sea cliffs and three amphitheater valleys cut after erosion, a
+  leeward reef and lagoon, sea stacks, and a young cone with a pit crater.
+  Six rivers plus hanging streams. Rivers are split at steep steps into
+  reaches and `Waterfall`s with plunge pools. The crater's lake becomes a lava
+  `Vent`, and a `LavaFlow` follows the routed flow to the sea, cut in as a
+  channel between levees; rivers keep clear of it. The save format is now
+  version 5, and cache names include the landform. The coastal island is
+  unchanged bit for bit (checked: 0 differing heights).
+- **Renderer** (`tarn_render::effects`, `shaders/effects/`): waterfalls,
+  lava lakes and flows, and particles (smoke, steam, spray, lava bursts). See
+  [11 As built](design/11-as-built.md), 09 Water.
+- **Climate**: warmth by latitude (`Calendar::warmth`, 47° temperate to 20°
+  tropical): mild all year, evergreen, no autumn, no snow below 4 km.
+- **Viewer scene**: tinted ground, tree ferns and undergrowth, no plants on
+  the lava or around the crater, lava lights that flare with the bursts, and
+  a tour (dawn at the cliffs, the hero waterfall, the crater, the lava's sea
+  entry at sunset, night offshore).
+- **Checked:** CPU previews and tests. Screenshots of the cliffs and hero
+  fall, the crater with a burst in flight, and the sea entry at sunset, all
+  in `captures/volcanic_*.png`.
+- **Not checked:** the tour end to end, the night views, and performance
+  numbers.
+- **Known issues:** grass grows right up to the crater rim (the ground masks
+  have no "bare rock" signal; the forest mask alone is cleared). The smoke
+  column is smooth rather than billowing. Lava lake crust shows faint
+  concentric rings from the two-phase advection. Long mountainside cascades
+  are drawn as waterfalls. Some falls on gentle slopes sit under the coarse
+  terrain LOD at a distance.
+- **Two GPU driver resets** happened during the first runs; see HANDOFF.md.
+
+## Scene switching (2026-12-04, evening)
+
+At the user's request: "Add scene switching to the panel so I can swap
+between the different islands we generate". The panel's first line is now a
+scene list (island, volcanic island, test scene). Picking one shows
+"Loading…" for a frame, then releases everything on the GPU (renderer,
+swapchain, Anti-Lag, device) and creates it afresh in the same window, by the
+same code that starts and stops the viewer: the renderer cannot unload a
+scene, and starting over leaves nothing of the old one behind. The render
+settings, the date, weather and panel's choices carry over, and so does the
+hour unless the tour sets it. The camera goes to the new scene's start (on its
+tour, if the tour was on, or as `app.tour` says coming from the test scene),
+and the latitude follows the scene unless `world.latitude` was set.
+`--switch-to <scene>@<frame>` (repeatable) takes the same path in automated
+runs, and "viewer ready" now logs the process's video memory
+(`Device::video_memory_in_use`).
+
+- **Checked:** one process at a time, frame generation off, all through
+  `--switch-to`: test → island; island → volcanic with the panel showing (its
+  fonts draw on the new renderer); volcanic → island (latitude back to 47°);
+  and island → volcanic → island → volcanic in one run, where the process
+  used 2541 MiB of video memory at both island loads and 2367 MiB at both
+  volcanic ones, so a switch leaves nothing behind. All exited cleanly, no
+  device removal.
+- **Not checked:** picking from the list by hand (the runs went in by the
+  option, which skips the list but not what it sets off); switching with
+  frame generation on, where FSR owns the swapchain (the list is disabled
+  then); the debug layer during a switch.
+- **Limits:** loading takes 4 to 6 seconds, during which the window does not
+  respond. A scene that fails to load (an island without its downloaded
+  assets) closes the viewer with the error, as it would at start-up.
+
+## Generated scenes, camera speed and wind (2026-12-04, evening)
+
+At the user's request: "Make the free cam shift speed adjustable in the panel
+so I can fly around faster, I'd also like to add a terrain generator menu so
+I can generate new customizable scenes on the fly with foliage and such
+included", and "Add wind options to the original panel as well".
+
+- **Camera:** speed and Shift multiplier sliders (`camera.speed`,
+  `camera.boost`).
+- **Wind:** `Climate::wind_override` holds the wind's speed and direction
+  while the weather changes everything else; the panel's "Set the wind by
+  hand", or `wind.speed` and `wind.direction`.
+- **Terrain generator** (apps/viewer/src/generator.rs): a window with the
+  landform, seed, summit height, erosion, slope limit, sea depth, glaciation,
+  rivers, side streams, lake size, forest, undergrowth, rocks, tree line and
+  latitude. The terrain is generated on a background thread, then loaded
+  through the scene switch as "Generated", dressed as the built-in island of
+  its landform (`Scene::coastal`, `Scene::tropical`, planted by `Foliage`).
+  Coastal scenes now also draw any waterfalls the terrain has (the built-in
+  island has none, and is unchanged: same plants and memory). Size and
+  resolution stay at 8 km and 2048 samples, the only ones the renderer has
+  been tried with; plants go up to twice the usual. The `gen.*` variables
+  give the starting recipe, and `--switch-to generated@N` generates one
+  without the panel.
+- **Checked:** one process at a time: the island with the wind set to 18 m/s
+  (unchanged otherwise); a coastal terrain, seed 42, 2200 m and three rivers
+  (generated in 8.9 s while the island kept rendering, then loaded); a
+  volcanic one, seed 11, with forest, undergrowth and rocks all at 2× (16
+  waterfalls, lava, 455,000 plants; the same video memory as the built-in
+  volcanic island); the generator window's layout in a screenshot. No device
+  removal.
+- **Not checked:** using the window and sliders by hand (the runs went in
+  through the `gen.*` variables); the extremes of every slider (lowest
+  erosion, highest summits, eight rivers); how the generated scenes look up
+  close at length.
+- **Limits:** the tour of a generated scene follows the built-in island's
+  plan and can pass through trees, so generated scenes start in free flight.
+  Each landform keeps its layout, whatever the seed. Generated terrain is
+  kept in memory only.
 
 Each milestone below has a **Result** paragraph saying what was built and
 where it departs from the plan. [11 As built](design/11-as-built.md) describes
@@ -502,8 +611,9 @@ In rough order of value for the look and the architecture:
 6. GPU terrain generation and 16 km regions.
 7. Texture streaming, once textures no longer fit comfortably (today about
    375 MiB of a 16 GB card).
-8. Waterfalls, which first need hydrology that keeps steep reaches; stronger
-   ripples in shallow water.
+8. Stronger ripples in shallow water. Waterfalls exist now, on the volcanic
+   island only; most of its 16 "falls" are steep cascades down 40° slopes
+   rather than free-falling curtains, which the ribbon shader treats alike.
 
 ## Dependency order
 

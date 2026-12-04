@@ -19,6 +19,10 @@ Options:
                            or --exit-after)
   --camera <x,y,z,tx,ty,tz>
                            Start with the camera at x,y,z looking at tx,ty,tz
+  --switch-to <scene>@<frame>
+                           Switch to another scene after this many frames, as
+                           the panel's scene list does (for automated tests;
+                           repeatable)
   --debug-layer            Enable the Direct3D debug layer (default in debug builds)
   --no-debug-layer         Disable the Direct3D debug layer
   --help                   Show this message
@@ -57,6 +61,8 @@ pub(crate) struct Options {
     pub(crate) screenshot: Option<std::path::PathBuf>,
     /// `--camera`: starting position and look-at target.
     pub(crate) camera: Option<[f32; 6]>,
+    /// `--switch-to`: scenes to switch to, and after how many frames each.
+    pub(crate) switch_to: Vec<(String, u64)>,
     /// `--debug-layer` / `--no-debug-layer`, if either was given.
     pub(crate) debug_layer: Option<bool>,
     /// `--set name=value` pairs, in the order given.
@@ -100,6 +106,15 @@ impl Options {
                         text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
                     options.camera = Some(numbers.try_into().map_err(|_| {
                         Error::Config(format!("`--camera {text}`: expected six numbers"))
+                    })?);
+                }
+                "--switch-to" => {
+                    let text = value("`scene@frame`")?;
+                    let switch = text.split_once('@').and_then(|(scene, frame)| {
+                        Some((scene.trim().to_owned(), frame.trim().parse::<u64>().ok()?))
+                    });
+                    options.switch_to.push(switch.ok_or_else(|| {
+                        Error::Config(format!("`--switch-to {text}`: expected `scene@frame`"))
                     })?);
                 }
                 "--debug-layer" => options.debug_layer = Some(true),
@@ -157,6 +172,12 @@ mod tests {
         );
         let options = parse(&["--camera", "1, 2, 3, 4.5, -5, 6"]).unwrap();
         assert_eq!(options.camera, Some([1.0, 2.0, 3.0, 4.5, -5.0, 6.0]));
+        let options =
+            parse(&["--switch-to", "volcanic@120", "--switch-to", "island@240"]).unwrap();
+        assert_eq!(
+            options.switch_to,
+            [("volcanic".to_owned(), 120), ("island".to_owned(), 240)]
+        );
     }
 
     #[test]
@@ -170,6 +191,8 @@ mod tests {
             &["--exit-after", "-1"],
             &["--camera", "1,2,3"],
             &["--camera", "1,2,3,a,b,c"],
+            &["--switch-to", "volcanic"],
+            &["--switch-to", "volcanic@soon"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be rejected");
         }

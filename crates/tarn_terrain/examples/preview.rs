@@ -16,9 +16,11 @@
 //!
 //! Pass a seed as the first argument to preview another landscape. Three
 //! more numbers, `x z half_extent` in meters, also write a close-up of that
-//! square to `relief_crop.png`.
+//! square to `relief_crop.png`. Put `volcanic` first to preview the volcanic
+//! island instead (`preview volcanic [seed [x z half_extent]]`); its relief
+//! maps mark waterfalls in white and lava in orange.
 
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec3Swizzles};
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -91,6 +93,34 @@ fn relief(terrain: &Terrain, center: Vec2, half_extent: f32, size: u32) -> RgbIm
         }
     });
     image_from(pixels, size, size)
+}
+
+/// Marks the waterfalls (white) and lava (orange) on a relief map of the
+/// square `center +- half_extent`.
+fn mark_features(image: &mut RgbImage, terrain: &Terrain, center: Vec2, half_extent: f32) {
+    let size = image.width() as f32;
+    let mut dot = |p: Vec3, color: Rgb<u8>| {
+        let uv = ((p.xz() - center) / half_extent + 1.0) * 0.5 * size;
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (x, z) = (uv.x as i64 + dx, uv.y as i64 + dz);
+            if (0..size as i64).contains(&x) && (0..size as i64).contains(&z) {
+                image.put_pixel(x as u32, z as u32, color);
+            }
+        }
+    };
+    for lava in &terrain.lava_flows {
+        lava.points.iter().for_each(|&p| dot(p, Rgb([255, 110, 20])));
+    }
+    for vent in &terrain.vents {
+        for k in 0..64 {
+            let angle = k as f32 / 64.0 * std::f32::consts::TAU;
+            let p = vent.position + Vec3::new(angle.cos(), 0.0, angle.sin()) * vent.radius;
+            dot(p, Rgb([255, 60, 0]));
+        }
+    }
+    for fall in &terrain.waterfalls {
+        fall.points.iter().for_each(|&p| dot(p, Rgb([255, 255, 255])));
+    }
 }
 
 /// A grayscale image of one per-sample layer, resized to `size`.
@@ -199,9 +229,14 @@ fn save(image: &RgbImage, dir: &Path, name: &str) {
 }
 
 fn main() {
-    let seed = std::env::args().nth(1).and_then(|arg| arg.parse().ok());
-    let desc =
-        TerrainDesc { seed: seed.unwrap_or(TerrainDesc::default().seed), ..TerrainDesc::default() };
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let volcanic = args.first().is_some_and(|arg| arg == "volcanic");
+    if volcanic {
+        args.remove(0);
+    }
+    let base = if volcanic { TerrainDesc::volcanic_island() } else { TerrainDesc::default() };
+    let seed = args.first().and_then(|arg| arg.parse().ok());
+    let desc = TerrainDesc { seed: seed.unwrap_or(base.seed), ..base };
     let out: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/terrain");
     std::fs::create_dir_all(&out).expect("create output directory");
 
@@ -257,18 +292,73 @@ fn main() {
             lake.surface, lake.area, lake.center.x, lake.center.y, lake.max_depth
         );
     }
+    for fall in &terrain.waterfalls {
+        let top = fall.points[0];
+        println!(
+            "waterfall: {:.0} m drop at ({:.0}, {:.0}) from {:.0} m, width {:.1} m, {} points{}",
+            fall.drop(),
+            top.x,
+            top.z,
+            top.y,
+            fall.width,
+            fall.points.len(),
+            if fall.into_sea { ", into the sea" } else { "" }
+        );
+    }
+    for vent in &terrain.vents {
+        let p = vent.position;
+        println!("vent: lava at {:.0} m, ({:.0}, {:.0}), radius {:.0} m", p.y, p.x, p.z, vent.radius);
+    }
+    for lava in &terrain.lava_flows {
+        let (first, last) = (lava.points[0], lava.points[lava.points.len() - 1]);
+        println!(
+            "lava flow: {} points from {:.0} m at ({:.0}, {:.0}) to {:.0} m at ({:.0}, {:.0})",
+            lava.points.len(),
+            first.y,
+            first.x,
+            first.z,
+            last.y,
+            last.x,
+            last.z
+        );
+    }
+
+    if volcanic {
+        // Height profiles out from the highest point, every 200 m.
+        let n = terrain.desc.resolution as usize;
+        let top = (0..terrain.heights.len())
+            .max_by(|&a, &b| terrain.heights[a].total_cmp(&terrain.heights[b]))
+            .unwrap_or(0);
+        let cell = terrain.desc.cell_size();
+        let origin = Vec2::new(
+            (top % n) as f32 * cell - 0.5 * desc.world_size,
+            (top / n) as f32 * cell - 0.5 * desc.world_size,
+        );
+        for (name, angle) in [("NE", -45.0f32), ("SE", 45.0), ("SW", 135.0), ("NW", -135.0)] {
+            let dir = Vec2::from_angle(angle.to_radians());
+            let heights: Vec<String> = (0..20)
+                .map(|k| origin + dir * (k as f32 * 200.0))
+                .map(|p| format!("{:.0}", terrain.height(p.x, p.y)))
+                .collect();
+            println!("profile {name} from ({:.0}, {:.0}): {}", origin.x, origin.y, heights.join(" "));
+        }
+    }
 
     // Images.
     let half = desc.world_size * 0.5;
-    save(&relief(&terrain, Vec2::ZERO, half, 1400), &out, "relief.png");
+    let mut map = relief(&terrain, Vec2::ZERO, half, 1400);
+    mark_features(&mut map, &terrain, Vec2::ZERO, half);
+    save(&map, &out, "relief.png");
     let focus =
         terrain.lakes.iter().max_by(|a, b| a.area.total_cmp(&b.area)).map(|lake| lake.center);
     let focus = focus.unwrap_or(Vec2::ZERO);
     save(&relief(&terrain, focus, 700.0, 1000), &out, "relief_lake.png");
     // Optional close-up: `preview <seed> <x> <z> <half extent>`.
-    let numbers: Vec<f32> = std::env::args().skip(2).filter_map(|arg| arg.parse().ok()).collect();
+    let numbers: Vec<f32> = args.iter().skip(1).filter_map(|arg| arg.parse().ok()).collect();
     if let [x, z, extent] = numbers[..] {
-        save(&relief(&terrain, Vec2::new(x, z), extent, 1000), &out, "relief_crop.png");
+        let mut crop = relief(&terrain, Vec2::new(x, z), extent, 1000);
+        mark_features(&mut crop, &terrain, Vec2::new(x, z), extent);
+        save(&crop, &out, "relief_crop.png");
     }
     save(&layer(&terrain, 1024, |i| terrain.wetness[i]), &out, "wetness.png");
     save(&layer(&terrain, 1024, |i| terrain.sediment[i]), &out, "sediment.png");
@@ -276,6 +366,16 @@ fn main() {
     save(&layer(&terrain, 1024, accumulation), &out, "flow_accumulation.png");
 
     let (w, h) = (1200, 675);
+    if volcanic {
+        // The windward cliffs from the sea, and the active cone.
+        let eye = Vec3::new(0.42 * desc.world_size, 260.0, -0.36 * desc.world_size);
+        let target = Vec3::new(-0.05 * desc.world_size, 400.0, 0.0);
+        save(&oblique(&terrain, eye, target, w, h), &out, "oblique_cliffs.png");
+        if let Some(vent) = terrain.vents.first() {
+            let eye = vent.position + Vec3::new(-900.0, 350.0, -700.0);
+            save(&oblique(&terrain, eye, vent.position, w, h), &out, "oblique_crater.png");
+        }
+    }
     let coast_eye = Vec3::new(-0.3 * desc.world_size, 320.0, 0.36 * desc.world_size);
     let coast_target = Vec3::new(0.15 * desc.world_size, 250.0, -0.15 * desc.world_size);
     save(&oblique(&terrain, coast_eye, coast_target, w, h), &out, "oblique_coast.png");

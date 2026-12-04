@@ -14,6 +14,7 @@
 //! `docs/design/10-post-and-display.md`.
 
 mod clouds;
+mod effects;
 mod frame;
 mod landscape;
 mod lens;

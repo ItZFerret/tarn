@@ -21,14 +21,15 @@
 //! All horizontal positions are stored in "reference meters", the layout of
 //! an 8192 m map, and scaled to the real map size when sampled.
 
-use crate::desc::TerrainDesc;
+use crate::desc::{Landform, TerrainDesc};
 use crate::grid::{Grid, smin, smoothstep};
 use crate::noise::{Rng, fbm, ridged, seed32, warp};
+use crate::volcano::Volcano;
 use glam::Vec2;
 use rayon::prelude::*;
 
 /// Side length of the map the layout constants below were designed for.
-const REFERENCE_SIZE: f32 = 8192.0;
+pub(crate) const REFERENCE_SIZE: f32 = 8192.0;
 /// Peak height the vertical constants below were designed for.
 const REFERENCE_HEIGHT: f32 = 1400.0;
 
@@ -39,35 +40,38 @@ const MASSIF_HEADROOM: f32 = 1.5;
 
 /// Distance from `p` to the segment `a`-`b`, and how far along the segment
 /// (0 at `a`, 1 at `b`) the nearest point is.
-fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
+pub(crate) fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
     ((a + ab * t - p).length(), t)
 }
 
 /// How far inland a point is and what kind of coast is nearest.
-struct Coast {
+pub(crate) struct Coast {
     /// Signed distance to the shoreline in reference meters, positive on land.
-    inland: f32,
+    pub(crate) inland: f32,
     /// 0 where the shore is a sandy beach, 1 where it is a rocky cliff.
-    cliff: f32,
+    pub(crate) cliff: f32,
 }
 
 /// The art-directed plan of the landscape for one seed.
 pub(crate) struct Layout {
     seed: u64,
     /// Real meters per reference meter.
-    scale: f32,
+    pub(crate) scale: f32,
     /// Height of the tallest peaks in meters.
-    relief: f32,
+    pub(crate) relief: f32,
     /// Depth of the open sea floor in meters.
-    ocean_depth: f32,
+    pub(crate) ocean_depth: f32,
     /// End points of the line the mountain range follows.
     range: [Vec2; 2],
     /// Control points of the main valley, from its head to the river mouth.
     valley: [Vec2; 5],
     /// Center and radius of each offshore islet.
     islets: [(Vec2, f32); 3],
+    /// The plan of a volcanic island, which replaces the mountain range,
+    /// the valley and the coastline above. `None` for the coastal landform.
+    pub(crate) volcano: Option<Volcano>,
 }
 
 impl Layout {
@@ -94,6 +98,14 @@ impl Layout {
             let radius = 60.0 + 70.0 * (jitter(0.5).x + 0.5);
             (on_coast + seaward * offshore + jitter(150.0), radius)
         });
+        let (volcano, islets) = match desc.landform {
+            Landform::Coastal => (None, islets),
+            Landform::Volcanic => {
+                let volcano = Volcano::new(&mut jitter);
+                let stacks = volcano.stacks(&mut jitter);
+                (Some(volcano), stacks)
+            }
+        };
         Self {
             seed: desc.seed,
             scale: desc.world_size / REFERENCE_SIZE,
@@ -102,16 +114,20 @@ impl Layout {
             range,
             valley,
             islets,
+            volcano,
         }
     }
 
     /// A noise seed for one named purpose, so layers never share a pattern.
-    fn channel(&self, channel: u32) -> u32 {
+    pub(crate) fn channel(&self, channel: u32) -> u32 {
         seed32(self.seed, channel)
     }
 
     /// Signed distance to the shoreline at reference position `q`.
     fn coast(&self, q: Vec2) -> Coast {
+        if let Some(volcano) = &self.volcano {
+            return volcano.coast(self, q);
+        }
         let half = REFERENCE_SIZE * 0.5;
         let w = warp(q, self.channel(11), 2600.0, 380.0);
         // The land mass: everything north-east of a diagonal line, inside a
@@ -155,7 +171,7 @@ impl Layout {
     /// Height of an islet's rock at reference position `q`: a cliff-ringed
     /// stack above water and a steep cone below, or far below the sea
     /// floor away from every islet.
-    fn islet_height(&self, q: Vec2) -> f32 {
+    pub(crate) fn islet_height(&self, q: Vec2) -> f32 {
         let mut height = f32::NEG_INFINITY;
         for (center, radius) in self.islets {
             let lumpy = 1.0 + 0.35 * fbm((q - center) / 90.0, self.channel(15), 2);
@@ -169,6 +185,9 @@ impl Layout {
     /// Height of the base landform, before any erosion, at a world position.
     pub(crate) fn height(&self, x: f32, z: f32) -> f32 {
         let q = Vec2::new(x, z) / self.scale;
+        if let Some(volcano) = &self.volcano {
+            return volcano.height(self, q);
+        }
         let coast = self.coast(q);
         let vertical = self.relief / REFERENCE_HEIGHT;
         // Real meters inland.
@@ -276,6 +295,15 @@ impl Layout {
                 *height += noise * coarse_cell * (0.03 + 0.3 * rock) * land;
             }
         });
+    }
+
+    /// Cuts the features of the landform that erosion would wear away (the
+    /// volcanic island's cliffs, valleys and crater) into the eroded
+    /// heights. Does nothing for the coastal landform.
+    pub(crate) fn reshape(&self, heights: &mut [f32], grid: Grid) {
+        if let Some(volcano) = &self.volcano {
+            volcano.reshape(self, heights, grid);
+        }
     }
 
     /// Roughens steep ground with rock outcrops and ledges: a few meters

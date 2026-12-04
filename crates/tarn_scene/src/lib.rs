@@ -20,6 +20,7 @@
 
 mod camera;
 mod climate;
+mod effects;
 mod environment;
 mod landscape;
 mod light;
@@ -27,6 +28,9 @@ mod mesh;
 
 pub use camera::Camera;
 pub use climate::{Calendar, Climate, Weather};
+pub use effects::{
+    Effects, Emitter, EmitterKind, LAVA_BURST_PERIOD, Lava, Waterfall, lava_burst_glow,
+};
 pub use environment::{
     Atmosphere, Clouds, Environment, Fog, Moon, NightSky, Ocean, Precipitation, Sun, Surfaces,
 };

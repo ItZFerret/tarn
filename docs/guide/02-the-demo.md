@@ -43,6 +43,10 @@ The sun rises from 9° to 42° over the flight and drops back at the end.
 | `Shift` | Ten times faster (the island is 8 km across) |
 | `Ctrl` | Five times slower |
 
+The panel's "Camera" section sets the flying speed and how many times faster
+`Shift` makes it; `camera.speed` (default 6 m/s) and `camera.boost` (default
+10) set them from the start.
+
 The camera is not stopped by the ground or the water. Below the surface you
 see the water from underneath: the sky through Snell's window, and light
 fading with depth.
@@ -133,7 +137,14 @@ its own). The settings panel (`Tab`) has sliders for all of them.
 | `world.latitude` | 47 | `0` for a tropical sun overhead, `65` for long low days |
 | `weather` | `fair` | `clear`, `cloudy`, `overcast`, `foggy`, `rain`, `storm`, `snow` |
 | `weather.auto` | 0 | `60` to let the weather change by itself about once a minute |
+| `wind.speed` | -1 (the weather's) | `15` for a strong wind whatever the weather |
+| `wind.direction` | 45 | Compass bearing the wind blows toward, with `wind.speed` |
 | `ocean.choppiness` | 1 | `0` for rounded swell |
+
+Under the weather list, "Set the wind by hand" takes the wind away from the
+weather: its speed and the direction it blows toward then stay as you set
+them while the weather changes everything else. The wind bends the grass and
+trees and drives the clouds, the waves and the rain.
 
 `K` and `L` move the clock an hour back or forward, `M` jumps a month ahead,
 and `J` steps to the next weather, changing over a few seconds.
@@ -172,7 +183,67 @@ cargo xtask image compare captures/a.png captures/b.png captures/ab.png
 cargo xtask image diff captures/a.png captures/b.png
 ```
 
-## The other scene
+## The volcanic island
+
+`--set app.scene=volcanic` loads a second, tropical island (latitude 20°
+unless `world.latitude` says otherwise). It is an old shield volcano worn into
+sea cliffs and amphitheater valleys on its windward (north-east) side, with
+waterfalls dropping off them into plunge pools and several rivers. A young
+cone in the east holds a lava lake that throws up a burst of glowing lava
+every few seconds, smokes, and spills a lava flow down to the sea, where it
+steams. The forest is tree ferns. The terrain is generated on the first run
+(`TerrainDesc::volcanic_island`) and cached next to the island's.
+
+The tour starts at dawn off the cliffs, flies in to the tallest waterfall and
+up over its lip, crosses to the crater, follows the lava down to the sea at
+sunset, and ends offshore at night with the volcano glowing.
+
+## Switching scenes
+
+The list at the top of the settings panel (`Tab`) switches between the
+island, the volcanic island and the test scene. The new scene loads in the
+same window in a few seconds (the window does not respond meanwhile), keeping
+the date, weather and render settings, and the time of day if you are flying
+yourself. On the guided flight, the new scene's flight starts from the
+beginning. The list is greyed out with frame generation on. If a scene cannot
+load (its assets are missing), the viewer closes with the error.
+
+For automated runs, `--switch-to volcanic@120` switches after 120 frames; give
+it more than once to switch again later.
+
+## Generating new scenes
+
+"Terrain generator…" in the panel opens a window for making a new landscape:
+
+| Section | Settings |
+| --- | --- |
+| Landform | Coastal (a mountain range, a river and a lake, fir forest) or volcanic (a tropical island with sea cliffs, waterfalls, lava and tree ferns), and the seed (`Random` picks one) |
+| Land | Highest summit, erosion (more cuts deeper valleys and takes longer), the steepest slope loose ground holds (lower gives smoother hills), sea depth, glaciation (coastal) |
+| Water | Rivers, side streams per river, the lake's size (coastal) |
+| Plants | Forest, undergrowth and rocks, each 0 to 2 times the usual, and the tree line |
+| Climate | Latitude: 47° temperate, 20° tropical |
+
+`Generate` builds the terrain in the background in about ten seconds, while
+the current scene keeps running, and then loads it as the scene "Generated" in
+the list, with its plants, rivers, waterfalls and (on a volcanic island) lava.
+It stays in the list until the next one is generated; it is not saved to
+disk. Changing the landform resets the other settings to that landform's
+usual ones, and "Usual settings" does so on purpose. Every landscape is 8 km
+across, and each landform keeps its layout (a coastal island's mountains
+are always in the north-east); the seed and the settings change the shapes.
+
+A generated scene starts with the camera in your hands. Its guided flight
+follows the built-in island's plan and may pass through trees or hills.
+
+The `gen.*` variables set the window's starting values (`--list-cvars` shows
+them), and `--switch-to generated@5` generates a scene from them without the
+panel:
+
+```powershell
+cargo xtask run --release -- --set gen.landform=volcanic --set gen.seed=11 --set gen.forest=2 --switch-to generated@5
+```
+
+## The test scene
 
 `--set app.scene=test` loads a small material test scene (a checkered floor,
 a spinning cube, and a grid of spheres from rough to smooth and plastic to

@@ -14,7 +14,7 @@
 //! The cell chains are handed to [`crate::river`] to be turned into smooth
 //! center lines with a water surface.
 
-use crate::desc::{SEA_LEVEL, TerrainDesc};
+use crate::desc::{Landform, SEA_LEVEL, TerrainDesc};
 use crate::flow::{Flow, trace_upstream};
 use crate::grid::{Grid, smoothstep};
 use crate::lake::LakeMap;
@@ -63,15 +63,21 @@ fn trim_headwater(path: &mut Vec<usize>, flow: &Flow, grid: Grid) {
 }
 
 /// Picks the main river and its tributaries on a routed surface and builds
-/// their samples.
+/// their samples. On a volcanic island no river passes a cell marked in
+/// `avoid` (the coastal landform has nothing to avoid).
 pub(crate) fn trace_network(
     heights: &[f32],
     grid: Grid,
     flow: &Flow,
     lakes: &LakeMap,
     desc: &TerrainDesc,
+    avoid: &[bool],
 ) -> Network {
-    let mut network = Network { samples: Vec::new(), rivers: Vec::new() };
+    if desc.landform == Landform::Volcanic {
+        return crate::falls::island_network(heights, grid, flow, lakes, desc, avoid);
+    }
+    let mut network =
+        Network { samples: Vec::new(), rivers: Vec::new(), pools: Vec::new(), falls: Vec::new() };
     let Some(mouth) = main_mouth(heights, grid, flow) else { return network };
     let map_scale = (desc.world_size / 8192.0).powi(2);
     // Main river: upstream from the mouth, then flipped to run downstream,
@@ -80,7 +86,7 @@ pub(crate) fn trace_network(
     main.reverse();
     trim_headwater(&mut main, flow, grid);
     let (source_area, mouth_area) = (flow.area[main[0]], flow.area[mouth]);
-    let tracer = Tracer { grid, flow, lakes, desc, source_area, mouth_area };
+    let tracer = Tracer { grid, flow, lakes, desc, source_area, mouth_area, cliffs: false };
     main.push(flow.receiver[mouth] as usize);
     network.samples = tracer.river(&main, None, SEA_LEVEL);
     network.rivers.push(0..network.samples.len());

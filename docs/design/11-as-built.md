@@ -189,8 +189,21 @@ resolution with no temporal anti-aliasing.
 - Reflections are traced: all geometry for the first 140 m of the ray, terrain
   only beyond. Refraction bends and tints the image already rendered behind
   the surface.
-- Not built: caustics, underwater, waterfalls and white water, interactive
-  ripples, path-traced water.
+- Not built at first: caustics, underwater, waterfalls and white water,
+  interactive ripples, path-traced water. The second pass added all but
+  white water; the volcanic island (below) added waterfalls.
+- **Waterfalls, lava and particles** (`tarn_render::effects`,
+  `shaders/effects/`) are drawn after the water surfaces, straight into the
+  scene color. Waterfalls are ribbons whose streaks scroll in travel time
+  and whose motion vectors follow the falling water (so the upscaler keeps
+  the streaks). Lava is a cracked crust dragged along by the flow. Smoke,
+  steam, spray and lava bursts are stateless billboards whose positions are
+  functions of time. None of them is in the acceleration structure. They
+  cast no shadows and do not show in reflections or in the reference path
+  tracer. Particles are shadowed by a march over the terrain heightmap, not
+  by rays: ray queries stay out of vertex shaders (see HANDOFF.md, 2026-12-04
+  afternoon). The lava's light reaches the scene through local lights that
+  the viewer places and flares with the bursts (`lava_burst_glow`).
 
 ### 10 Post and display
 

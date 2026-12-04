@@ -153,6 +153,8 @@ pub struct Pipeline {
 pub struct Device {
     pub(crate) device: ID3D12Device5,
     pub(crate) dxgi: IDXGIFactory6,
+    /// The GPU the device runs on, for memory budget queries.
+    adapter: IDXGIAdapter4,
     pub(crate) queue: ID3D12CommandQueue,
     pub(crate) list: ID3D12GraphicsCommandList6,
     fence: ID3D12Fence,
@@ -273,6 +275,7 @@ impl Device {
         let mut this = Self {
             device,
             dxgi,
+            adapter,
             queue,
             list,
             fence,
@@ -628,6 +631,17 @@ impl Device {
             return Err(self.removal_or(error, "placing a texture"));
         }
         Ok(Some((resource.expect("CreatePlacedResource succeeded"), placement)))
+    }
+
+    /// Bytes of video memory this process is using, by the operating
+    /// system's count (every device in the process, and memory the driver
+    /// and SDKs allocated themselves). `None` if the query fails.
+    pub fn video_memory_in_use(&self) -> Option<u64> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query on a live adapter, written into `info`.
+        unsafe { self.adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()
+            .map(|()| info.CurrentUsage)
     }
 
     /// How much memory the heaps that sampled textures are placed in hold.

@@ -23,6 +23,7 @@ use crate::post::{AutoExposure, Post, PostFrame};
 #[cfg(feature = "radiance-cache")]
 use crate::radiance_cache::RadianceCachePasses;
 use crate::ray_regeneration::RayRegeneration;
+use crate::effects::EffectsSystem;
 use crate::ripples::Ripples;
 use crate::scene::GpuScene;
 use crate::sky::Sky;
@@ -419,6 +420,8 @@ pub struct Renderer {
     weather: WeatherPasses,
     /// Interactive ripples on the water around the camera.
     ripples: Ripples,
+    /// Waterfalls, lava and particles.
+    effects: EffectsSystem,
     lens: Lens,
     overlay: Overlay,
     /// The textures that the display passes (upscaling to tone mapping)
@@ -487,6 +490,7 @@ impl Renderer {
         let ocean = OceanSystem::new(device, &mut pipelines)?;
         let weather = WeatherPasses::new(device, &mut pipelines)?;
         let ripples = Ripples::new(device, &mut pipelines)?;
+        let effects = EffectsSystem::new(device, &mut pipelines)?;
         let lens = Lens::new(device, &mut pipelines)?;
         let overlay = Overlay::new(device, &mut pipelines)?;
         let local_lights = LocalLights::new(device, &mut pipelines)?;
@@ -526,6 +530,7 @@ impl Renderer {
             radiance_cache,
             weather,
             ripples,
+            effects,
             lens,
             overlay,
             graph_pool: TransientPool::new(),
@@ -555,6 +560,13 @@ impl Renderer {
     /// A stone the size of a fist is about `radius` 0.15, `depth` 0.05.
     pub fn drop_into_water(&mut self, position: Vec3, radius: f32, depth: f32) {
         self.ripples.drop_at(position.xz(), radius, depth);
+    }
+
+    /// Replaces the waterfalls, lava and particle sources drawn with
+    /// `effects`. The light that lava gives off is not included: add local
+    /// lights for it (see [`set_lights`](Self::set_lights)).
+    pub fn set_effects(&mut self, device: &mut Device, effects: &Effects) -> Result<()> {
+        self.effects.set(device, effects)
     }
 
     /// Replaces the local lights (lamps, lanterns, fires) with `lights`.
@@ -1058,6 +1070,13 @@ impl Renderer {
                     &self.targets,
                     clouds,
                     (&ocean, inland_water),
+                )?;
+                self.effects.render(
+                    device,
+                    &self.pipelines,
+                    &self.targets,
+                    self.ocean.simulated(),
+                    view.time,
                 )?;
                 if self.environment.fog.density > 0.0 && self.settings.fog_steps > 0 {
                     self.weather.fog(

@@ -15,6 +15,7 @@
 //! ```
 
 mod controls;
+mod generator;
 mod options;
 mod overlay;
 mod scenes;
@@ -23,10 +24,12 @@ mod tour;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tarn::log::Level;
 use tarn::prelude::*;
+use tarn::terrain::Landform;
 use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -36,6 +39,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use controls::Controls;
+use generator::{Generated, Generation, Recipe, RecipeVars};
 use options::Options;
 use overlay::{Overlay, Panel};
 use scenes::Scene;
@@ -72,6 +76,13 @@ struct Settings {
     latitude: CVar<f32>,
     weather: CVar<String>,
     weather_auto: CVar<f32>,
+    wind_speed: CVar<f32>,
+    wind_direction: CVar<f32>,
+    camera_speed: CVar<f32>,
+    camera_boost: CVar<f32>,
+    generator_window: CVar<bool>,
+    /// The terrain generator's starting recipe.
+    recipe: RecipeVars,
     stones: CVar<f32>,
     preset: CVar<String>,
     grass: CVar<bool>,
@@ -113,7 +124,7 @@ impl Settings {
             scene: cvars.register(
                 "app.scene",
                 String::from("island"),
-                "What to show: island (the demo landscape) or test (material test scene)",
+                "What to show: island (the demo landscape), volcanic (a tropical volcanic island with waterfalls and lava) or test (material test scene)",
             ),
             vsync: cvars.register("app.vsync", true, "Wait for vertical sync when presenting"),
             animate: cvars.register("app.animate", true, "Advance scene animation"),
@@ -230,6 +241,32 @@ impl Settings {
                 0.0,
                 "Change the weather by itself about every this many seconds (0 = never)",
             ),
+            wind_speed: cvars.register(
+                "wind.speed",
+                -1.0,
+                "Wind speed in m/s whatever the weather (negative = the weather's own)",
+            ),
+            wind_direction: cvars.register(
+                "wind.direction",
+                45.0,
+                "Compass bearing in degrees the wind blows toward, with wind.speed",
+            ),
+            camera_speed: cvars.register(
+                "camera.speed",
+                6.0,
+                "Flying speed in meters per second",
+            ),
+            camera_boost: cvars.register(
+                "camera.boost",
+                10.0,
+                "How many times faster the camera flies with Shift held",
+            ),
+            generator_window: cvars.register(
+                "app.generator",
+                false,
+                "Open the terrain generator's window at start-up",
+            ),
+            recipe: RecipeVars::register(cvars),
             preset: cvars.register(
                 "r.preset",
                 String::new(),
@@ -355,6 +392,15 @@ struct Viewer {
     touring: bool,
     /// The settings panel, once the window exists.
     overlay: Option<Overlay>,
+    /// The scene picked in the panel, loaded after the next frame (which
+    /// shows that it is loading).
+    pending_scene: Option<String>,
+    /// The terrain generator's recipe, as the panel last left it.
+    recipe: Recipe,
+    /// A terrain being generated in the background.
+    generation: Option<Generation>,
+    /// The last terrain generated: the "generated" scene.
+    generated: Option<Arc<Generated>>,
     started: Instant,
     last_frame: Instant,
     frames: u64,
@@ -372,17 +418,26 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// Creates the device, swapchain, renderer and scene `app.scene` names,
+    /// in `window` if given (a scene switch keeps the window), otherwise in a
+    /// new one.
     fn create_graphics(
         &mut self,
         event_loop: &ActiveEventLoop,
+        window: Option<Window>,
     ) -> Result<Graphics, Box<dyn Error>> {
         tarn::profile_scope!("create_graphics");
-        let width = self.cvars.get(self.settings.width).max(1);
-        let height = self.cvars.get(self.settings.height).max(1);
-        let attributes = Window::default_attributes()
-            .with_title(self.cvars.get(self.settings.title))
-            .with_inner_size(LogicalSize::new(width, height));
-        let window = event_loop.create_window(attributes)?;
+        let window = match window {
+            Some(window) => window,
+            None => {
+                let width = self.cvars.get(self.settings.width).max(1);
+                let height = self.cvars.get(self.settings.height).max(1);
+                let attributes = Window::default_attributes()
+                    .with_title(self.cvars.get(self.settings.title))
+                    .with_inner_size(LogicalSize::new(width, height));
+                event_loop.create_window(attributes)?
+            }
+        };
         let size = window.inner_size();
 
         let debug_layer = self.options.debug_layer.unwrap_or(cfg!(debug_assertions));
@@ -485,6 +540,27 @@ impl Viewer {
         ocean.enabled = self.cvars.get(self.settings.ocean);
         ocean.sea_level = self.cvars.get(self.settings.ocean_level);
         ocean.choppiness = self.cvars.get(self.settings.ocean_choppiness);
+        let scene_name = self.cvars.get(self.settings.scene);
+        let overridden =
+            |cvar: &str| self.options.cvar_overrides.iter().any(|(name, _)| name == cvar);
+        let generated = match scene_name.as_str() {
+            "generated" => Some(
+                self.generated.clone().ok_or("app.scene: no terrain has been generated yet")?,
+            ),
+            _ => None,
+        };
+        // The volcanic island lies in the tropics and a generated scene
+        // where its recipe says, unless told otherwise (and the other scenes
+        // back at the default latitude, after a switch).
+        if !overridden("world.latitude") {
+            match (scene_name.as_str(), &generated) {
+                (_, Some(generated)) => {
+                    self.cvars.set(self.settings.latitude, generated.recipe.latitude);
+                }
+                ("volcanic", _) => self.cvars.set(self.settings.latitude, 20.0),
+                _ => self.cvars.reset("world.latitude")?,
+            }
+        }
         self.climate = Climate::new(Calendar {
             day_of_year: self.cvars.get(self.settings.day).rem_euclid(365.25),
             hour: self.cvars.get(self.settings.hour).rem_euclid(24.0),
@@ -498,16 +574,34 @@ impl Viewer {
         self.climate.settle();
         let auto = self.cvars.get(self.settings.weather_auto);
         self.climate.auto_change = (auto > 0.0).then_some(auto);
-        let scene = match self.cvars.get(self.settings.scene).as_str() {
+        let wind = self.cvars.get(self.settings.wind_speed);
+        self.climate.wind_override = (wind >= 0.0)
+            .then(|| (wind, self.cvars.get(self.settings.wind_direction).to_radians()));
+        let scene = match scene_name.as_str() {
             "test" => Scene::test_scene(&mut device, &mut renderer)?,
-            "island" => {
-                // The island sits in the sea unless told otherwise.
-                if !self.options.cvar_overrides.iter().any(|(name, _)| name == "ocean.enabled") {
+            "island" | "volcanic" | "generated" => {
+                // Islands sit in the sea unless told otherwise.
+                if !overridden("ocean.enabled") {
                     renderer.environment.ocean.enabled = true;
                 }
                 let asset_dir = find_asset_dir(&executable_dir)?;
                 let compress = self.cvars.get(self.settings.compress_textures);
-                Scene::island(&mut device, &mut renderer, &asset_dir, compress)?
+                let (device, renderer) = (&mut device, &mut renderer);
+                match (scene_name.as_str(), &generated) {
+                    (_, Some(generated)) => {
+                        let (terrain, foliage) = (&generated.terrain, &generated.recipe.foliage);
+                        match generated.recipe.landform {
+                            Landform::Volcanic => Scene::tropical(
+                                device, renderer, terrain, foliage, &asset_dir, compress,
+                            )?,
+                            _ => Scene::coastal(
+                                device, renderer, terrain, foliage, &asset_dir, compress,
+                            )?,
+                        }
+                    }
+                    ("island", _) => Scene::island(device, renderer, &asset_dir, compress)?,
+                    _ => Scene::volcanic(device, renderer, &asset_dir, compress)?,
+                }
             }
             other => return Err(format!("app.scene: unknown scene '{other}'").into()),
         };
@@ -527,7 +621,12 @@ impl Viewer {
             reserved_mib = memory.reserved >> 20,
             "placed textures"
         );
-        info!(width, height, "viewer ready");
+        info!(
+            width,
+            height,
+            video_memory_mib = device.video_memory_in_use().map(|bytes| bytes >> 20),
+            "viewer ready"
+        );
         Ok(Graphics { renderer, swapchain, generator, anti_lag, device, scene, window })
     }
 
@@ -634,7 +733,29 @@ impl Viewer {
         let overlay_frame = match &mut self.overlay {
             Some(overlay) => {
                 let mut time_speed = self.cvars.get(self.settings.time_speed);
+                let current = self.cvars.get(self.settings.scene);
+                let shown = self.pending_scene.clone().unwrap_or_else(|| current.clone());
+                let mut scene_name = shown.clone();
+                let mut generate = false;
                 let mut panel = Panel {
+                    scene: &mut scene_name,
+                    loading: self.pending_scene.is_some(),
+                    // Switching recreates the swapchain, which with frame
+                    // generation is FSR's own: not tried yet.
+                    can_switch: generator.is_none(),
+                    generated: self.generated.as_ref().map(|generated| {
+                        let recipe = &generated.recipe;
+                        let landform = match recipe.landform {
+                            Landform::Volcanic => "volcanic",
+                            _ => "coastal",
+                        };
+                        format!("Generated ({landform}, seed {})", recipe.seed)
+                    }),
+                    recipe: &mut self.recipe,
+                    generating: self.generation.as_ref().map(Generation::status),
+                    generate: &mut generate,
+                    speed: &mut self.controls.speed,
+                    boost: &mut self.controls.boost,
                     settings: &mut renderer.settings,
                     climate: &mut self.climate,
                     time_speed: &mut time_speed,
@@ -645,6 +766,18 @@ impl Viewer {
                 };
                 let frame = overlay.run(window, &mut panel);
                 self.cvars.set(self.settings.time_speed, time_speed);
+                // A scene picked from the list; a freshly generated one
+                // reloads even if a generated scene is showing.
+                if scene_name != shown {
+                    self.pending_scene = (scene_name != current).then_some(scene_name);
+                }
+                if generate && self.generation.is_none() {
+                    info!(recipe = ?self.recipe, "generating a terrain");
+                    match Generation::start(self.recipe) {
+                        Ok(generation) => self.generation = Some(generation),
+                        Err(error) => warn!("could not start the terrain generator: {error}"),
+                    }
+                }
                 self.touring &= scene.tour.is_some();
                 frame
             }
@@ -741,10 +874,103 @@ impl Viewer {
         Ok(!last_frame)
     }
 
-    fn shut_down(&mut self) {
+    /// Starts generating a terrain from the panel's recipe in the
+    /// background. [`poll_generation`](Self::poll_generation) loads it once
+    /// it is ready.
+    fn start_generation(&mut self) {
+        if self.generation.is_some() {
+            return;
+        }
+        // (The panel's "Generate" button does the same inside `frame`.)
+        info!(recipe = ?self.recipe, "generating a terrain");
+        match Generation::start(self.recipe) {
+            Ok(generation) => self.generation = Some(generation),
+            Err(error) => warn!("could not start the terrain generator: {error}"),
+        }
+    }
+
+    /// Switches to the generated terrain once the generator has finished.
+    fn poll_generation(&mut self) {
+        if !self.generation.as_ref().is_some_and(Generation::finished) {
+            return;
+        }
+        let Some(generation) = self.generation.take() else {
+            return;
+        };
+        match generation.finish() {
+            Ok(generated) => {
+                self.generated = Some(Arc::new(generated));
+                self.pending_scene = Some(String::from("generated"));
+            }
+            Err(error) => warn!("{error}"),
+        }
+    }
+
+    /// Loads the scene picked in the panel in place of the current one.
+    ///
+    /// Everything on the GPU is released and created afresh, by the same
+    /// code that starts and stops the viewer: the renderer has no way to
+    /// unload a scene, and starting over leaves nothing of the old one
+    /// behind. Only the window, the panel's choices, the render settings,
+    /// the date, time and weather carry over.
+    fn switch_scene(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(name) = self.pending_scene.take() else {
+            return;
+        };
         let Some(graphics) = self.graphics.take() else {
             return;
         };
+        if graphics.generator.is_some() {
+            warn!("scenes cannot be switched with frame generation on");
+            self.graphics = Some(graphics);
+            return;
+        }
+        info!(scene = %name, "switching scene");
+        let settings = graphics.renderer.settings;
+        // Keep flying the tour, or flying yourself; coming from a scene with
+        // no tour, do as `app.tour` says.
+        let touring = match graphics.scene.tour {
+            Some(_) => self.touring,
+            None => self.cvars.get(self.settings.tour),
+        };
+        let climate = self.climate.clone();
+        let window = self.release(graphics);
+        self.cvars.set(self.settings.scene, name);
+        // The camera option placed the camera in the first scene.
+        self.options.camera = None;
+        match self.create_graphics(event_loop, Some(window)) {
+            Ok(mut graphics) => {
+                graphics.renderer.settings = settings;
+                let latitude = self.climate.calendar.latitude;
+                self.climate = climate;
+                self.climate.calendar.latitude = latitude;
+                info!(latitude = latitude.to_degrees(), "scene switched");
+                // A generated scene starts in free flight: its tour follows
+                // the plan of the built-in island of its kind, which may not
+                // suit the new land (it is still there in the panel).
+                let generated = self.cvars.get(self.settings.scene) == "generated";
+                self.touring = touring && graphics.scene.tour.is_some() && !generated;
+                self.overlay = self.overlay.as_ref().map(|overlay| overlay.reopened(&graphics.window));
+                self.graphics = Some(graphics);
+                self.started = Instant::now();
+                self.last_frame = Instant::now();
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn shut_down(&mut self) {
+        if let Some(graphics) = self.graphics.take() {
+            drop(self.release(graphics));
+        }
+    }
+
+    /// Releases everything on the GPU, in the order it has to go, and
+    /// returns the window.
+    fn release(&mut self, graphics: Graphics) -> Window {
         let Graphics { renderer, swapchain, generator, anti_lag, mut device, window, .. } =
             graphics;
         // The pacing log holds on to the swapchain until it finishes.
@@ -773,6 +999,11 @@ impl Viewer {
             self.failure
                 .get_or_insert_with(|| format!("{errors} Direct3D debug-layer errors").into());
         }
+        // The FSR contexts in the renderer must not be destroyed while the
+        // GPU may still be using them.
+        if let Err(error) = device.flush() {
+            warn!("while shutting down: {error}");
+        }
         drop(renderer);
         let destroyed = match generator {
             Some(generator) => {
@@ -791,7 +1022,7 @@ impl Viewer {
         // Anti-Lag 2 must be released before the device.
         drop(anti_lag);
         drop(device);
-        drop(window);
+        window
     }
 }
 
@@ -823,7 +1054,7 @@ impl ApplicationHandler for Viewer {
         if self.graphics.is_some() {
             return;
         }
-        match self.create_graphics(event_loop) {
+        match self.create_graphics(event_loop, None) {
             Ok(graphics) => {
                 // Automated runs leave the panel out of their screenshots
                 // unless asked for it.
@@ -831,7 +1062,9 @@ impl ApplicationHandler for Viewer {
                     self.options.cvar_overrides.iter().any(|(name, _)| name == "app.overlay");
                 let visible = self.cvars.get(self.settings.overlay)
                     && (self.options.frames.is_none() || asked);
-                self.overlay = Some(Overlay::new(&graphics.window, visible));
+                let mut overlay = Overlay::new(&graphics.window, visible);
+                overlay.generator_open = self.cvars.get(self.settings.generator_window);
+                self.overlay = Some(overlay);
                 self.graphics = Some(graphics);
                 self.started = Instant::now();
                 self.last_frame = Instant::now();
@@ -952,7 +1185,23 @@ impl ApplicationHandler for Viewer {
             WindowEvent::Focused(false) => self.controls.release_all(),
             WindowEvent::RedrawRequested => {
                 tarn::profile::frame_mark();
+                if let Some((scene, _)) =
+                    self.options.switch_to.iter().find(|(_, at)| *at == self.frames)
+                {
+                    // Switching to a generated scene before there is one
+                    // generates it, from the `gen.*` recipe.
+                    if scene == "generated" && self.generated.is_none() {
+                        self.start_generation();
+                    } else {
+                        self.pending_scene = Some(scene.clone());
+                    }
+                }
+                self.poll_generation();
+                // A scene picked last frame is loaded after this one, which
+                // shows the panel saying so.
+                let switching = self.pending_scene.is_some();
                 match self.frame() {
+                    Ok(true) if switching => self.switch_scene(event_loop),
                     Ok(true) => {}
                     Ok(false) => event_loop.exit(),
                     Err(error) => {
@@ -1191,17 +1440,25 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let mut controls = Controls::default();
+    controls.speed = cvars.get(settings.camera_speed);
+    controls.boost = cvars.get(settings.camera_boost);
+    let recipe = settings.recipe.recipe(&cvars);
     let event_loop = EventLoop::new()?;
     let mut viewer = Viewer {
         cvars,
         settings,
         options,
         graphics: None,
-        controls: Controls::default(),
+        controls,
         camera: Camera::default(),
         climate: Climate::new(Calendar::default()),
         touring: false,
         overlay: None,
+        pending_scene: None,
+        recipe,
+        generation: None,
+        generated: None,
         started: Instant::now(),
         last_frame: Instant::now(),
         frames: 0,

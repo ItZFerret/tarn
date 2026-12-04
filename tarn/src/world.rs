@@ -37,7 +37,12 @@ pub const TREE_LINE: f32 = 520.0;
 /// was generated before. Generation takes around ten seconds; loading takes
 /// a fraction of one.
 pub fn cached_terrain(desc: &TerrainDesc, cache_dir: &Path) -> Result<Terrain> {
-    let file = cache_dir.join(format!("terrain_seed{}_{}.bin", desc.seed, desc.resolution));
+    let file = cache_dir.join(format!(
+        "terrain_{}_seed{}_{}.bin",
+        desc.landform.name(),
+        desc.seed,
+        desc.resolution
+    ));
     if let Ok(terrain) = Terrain::load(&file) {
         // The file name only covers the seed and resolution; make sure the
         // rest of the description is the one asked for too.
@@ -316,6 +321,12 @@ pub fn standard_ground_with(
 /// Forest grows on gentle, dry ground between the beach and the tree line,
 /// in large irregular stands with clearings between them.
 pub fn forest_density(terrain: &Terrain, x: f32, z: f32) -> f32 {
+    forest_density_below(terrain, x, z, TREE_LINE)
+}
+
+/// [`forest_density`] with the tree line at `tree_line` meters instead of
+/// [`TREE_LINE`]: tropical forest, for one, climbs much higher.
+pub fn forest_density_below(terrain: &Terrain, x: f32, z: f32, tree_line: f32) -> f32 {
     let height = terrain.height(x, z);
     let slope = terrain.slope(x, z).to_degrees();
     let n = terrain.desc.resolution as usize;
@@ -326,11 +337,11 @@ pub fn forest_density(terrain: &Terrain, x: f32, z: f32) -> f32 {
     let shore = terrain.shore_distance[nearest(z) * n + nearest(x)];
     let stands = fbm(vec2(x, z) / 520.0, 4);
     let altitude =
-        smoothstep(4.0, 14.0, height) * (1.0 - smoothstep(TREE_LINE - 140.0, TREE_LINE, height));
+        smoothstep(4.0, 14.0, height) * (1.0 - smoothstep(tree_line - 140.0, tree_line, height));
     let gentle = 1.0 - smoothstep(26.0, 36.0, slope);
     let dry = smoothstep(5.0, 16.0, shore);
     // Thresholding the noise leaves clearings; forest gets rarer with height.
-    let cover = smoothstep(0.42, 0.56, stands + 0.12 - 0.25 * (height / TREE_LINE).clamp(0.0, 1.0));
+    let cover = smoothstep(0.42, 0.56, stands + 0.12 - 0.25 * (height / tree_line).clamp(0.0, 1.0));
     altitude * gentle * dry * cover
 }
 
@@ -387,6 +398,16 @@ pub fn load_models(paths: &[PathBuf]) -> Vec<Result<tarn_asset::Model>> {
 /// Converts a generated terrain into the landscape the renderer draws,
 /// covered with `layers`.
 pub fn landscape_from_terrain(terrain: &Terrain, layers: [GroundLayer; GROUND_KINDS]) -> Landscape {
+    landscape_from_terrain_with(terrain, layers, TREE_LINE)
+}
+
+/// [`landscape_from_terrain`] with forest up to `tree_line` meters (see
+/// [`forest_density_below`]).
+pub fn landscape_from_terrain_with(
+    terrain: &Terrain,
+    layers: [GroundLayer; GROUND_KINDS],
+    tree_line: f32,
+) -> Landscape {
     let n = terrain.desc.resolution as usize;
     let size = terrain.desc.world_size;
     let position = |index: usize| {
@@ -402,7 +423,7 @@ pub fn landscape_from_terrain(terrain: &Terrain, layers: [GroundLayer; GROUND_KI
                 to_byte(terrain.wetness[index]),
                 to_byte(terrain.sediment[index]),
                 Landscape::encode_shore_distance(terrain.shore_distance[index]),
-                to_byte(forest_density(terrain, x, z)),
+                to_byte(forest_density_below(terrain, x, z, tree_line)),
             ]
         })
         .collect();
@@ -413,7 +434,7 @@ pub fn landscape_from_terrain(terrain: &Terrain, layers: [GroundLayer; GROUND_KI
         heights: terrain.heights.clone(),
         masks,
         layers,
-        tree_line: TREE_LINE,
+        tree_line,
         canopy_distance: 0.0,
         water: has_water.then(|| InlandWater {
             surface: terrain.water_surface.clone(),

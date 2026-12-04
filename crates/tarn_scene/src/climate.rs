@@ -22,8 +22,12 @@
 //! assert!(environment.surfaces.autumn > 0.5);
 //! ```
 //!
-//! The model is a plausible temperate maritime climate at mid latitudes in
-//! the northern hemisphere, tuned to look right rather than to forecast.
+//! The model is a plausible maritime climate in the northern hemisphere,
+//! tuned to look right rather than to forecast. At mid latitudes (47° and
+//! beyond) it is temperate, with snowy winters and autumn colors; toward
+//! the tropics (20° and nearer the equator) it warms into an island climate
+//! that is mild all year, evergreen and free of snow below the highest
+//! mountains.
 
 use std::f32::consts::{PI, TAU};
 
@@ -129,38 +133,51 @@ impl Calendar {
         ((self.hour / 24.0 + self.day_of_year / YEAR) * TAU).rem_euclid(TAU)
     }
 
+    /// How tropical the latitude is: 0 at 47° and further from the
+    /// equator, 1 at 20° and nearer.
+    pub fn warmth(&self) -> f32 {
+        smoothstep(47f32.to_radians(), 20f32.to_radians(), self.latitude.abs())
+    }
+
     /// Average air temperature at sea level on `day` of the year, in °C.
-    fn mean_temperature(day: f32) -> f32 {
-        9.5 + 8.5 * (TAU * (day - 110.0) / YEAR).sin()
+    /// The tropics are warmer and their seasons milder.
+    fn mean_temperature(&self, day: f32) -> f32 {
+        let warmth = self.warmth();
+        9.5 + 14.5 * warmth + (8.5 - 7.0 * warmth) * (TAU * (day - 110.0) / YEAR).sin()
     }
 
     /// Air temperature at sea level right now in fair weather, in °C:
     /// the seasonal average plus the warmth of the afternoon or the chill
     /// before dawn.
     pub fn sea_level_temperature(&self) -> f32 {
-        Self::mean_temperature(self.days()) + 4.0 * (TAU * (self.hour - 15.0) / 24.0).cos()
+        self.mean_temperature(self.days()) + 4.0 * (TAU * (self.hour - 15.0) / 24.0).cos()
     }
 
     /// Altitude in meters above which last winter's snow still lies. It
     /// trails the temperature by about a month: snow lingers into spring.
     pub fn seasonal_snow_line(&self) -> f32 {
-        let lagged = Self::mean_temperature(self.days() - 25.0);
-        ((lagged + 2.0) / LAPSE_RATE).clamp(-50.0, HIGHEST_SNOW_LINE)
+        let lagged = self.mean_temperature(self.days() - 25.0);
+        // In the tropics only the highest volcanoes keep any snow.
+        let highest = HIGHEST_SNOW_LINE + 4000.0 * self.warmth();
+        ((lagged + 2.0) / LAPSE_RATE).clamp(-50.0, highest)
     }
 
     /// How green the vegetation is, from 0.2 (winter) to 1 (early summer).
+    /// Tropical forest stays green all year.
     pub fn greenness(&self) -> f32 {
         let day = self.days();
         let growing = smoothstep(75.0, 135.0, day) * (1.0 - smoothstep(270.0, 325.0, day));
         // Late summer dries the grass a little.
         let dry = 0.15 * (-((day - 225.0) / 25.0).powi(2)).exp();
-        0.2 + 0.8 * growing - dry
+        let temperate = 0.2 + 0.8 * growing - dry;
+        temperate + (0.95 - temperate) * self.warmth()
     }
 
-    /// How far autumn colors have come in, from 0 to 1.
+    /// How far autumn colors have come in, from 0 to 1. None in the
+    /// tropics.
     pub fn autumn(&self) -> f32 {
         let day = self.days();
-        smoothstep(250.0, 285.0, day) * (1.0 - smoothstep(310.0, 340.0, day))
+        smoothstep(250.0, 285.0, day) * (1.0 - smoothstep(310.0, 340.0, day)) * (1.0 - self.warmth())
     }
 
     /// The astronomical season: "spring", "summer", "autumn" or "winter".
@@ -372,6 +389,10 @@ pub struct Climate {
     /// While set, the weather moves on to another preset by itself, about
     /// every this many seconds.
     pub auto_change: Option<f32>,
+    /// While set, the wind blows at this speed (meters per second) toward
+    /// this compass direction (radians) whatever the weather, which keeps
+    /// changing everything else.
+    pub wind_override: Option<(f32, f32)>,
     from: Weather,
     to: Weather,
     progress: f32,
@@ -392,6 +413,7 @@ impl Climate {
             calendar,
             weather: Weather::FAIR,
             auto_change: None,
+            wind_override: None,
             from: Weather::FAIR,
             to: Weather::FAIR,
             progress: 1.0,
@@ -425,6 +447,13 @@ impl Climate {
         for _ in 0..600 {
             self.update_ground(1.0);
         }
+    }
+
+    /// The wind near the ground: speed in meters per second, and the compass
+    /// direction it blows toward in radians. The weather's, unless
+    /// [`wind_override`](Self::wind_override) is set.
+    pub fn wind(&self) -> (f32, f32) {
+        self.wind_override.unwrap_or((self.weather.wind_speed, self.weather.wind_direction))
     }
 
     /// Air temperature at `altitude` meters, in °C.
@@ -507,8 +536,9 @@ impl Climate {
         environment.night_sky.rotation = calendar.sky_rotation();
         environment.night_sky.latitude = calendar.latitude;
 
-        let (sin, cos) = weather.wind_direction.sin_cos();
-        let wind = vec2(sin, -cos) * weather.wind_speed;
+        let (wind_speed, wind_direction) = self.wind();
+        let (sin, cos) = wind_direction.sin_cos();
+        let wind = vec2(sin, -cos) * wind_speed;
         let clouds = &mut environment.clouds;
         clouds.coverage = weather.cloud_coverage;
         clouds.density = weather.cloud_density;
@@ -517,13 +547,13 @@ impl Climate {
         // Wind is stronger aloft.
         clouds.wind = wind * 1.4 + vec2(3.0, 1.0);
         environment.atmosphere.haze_density = weather.haze;
-        environment.ocean.wind_speed = weather.wind_speed.max(1.5);
-        environment.ocean.wind_direction = weather.wind_direction;
+        environment.ocean.wind_speed = wind_speed.max(1.5);
+        environment.ocean.wind_direction = wind_direction;
 
         // Ground fog, plus a morning mist in the valleys on calm, damp days.
         let hour = calendar.hour;
         let dawn = smoothstep(3.5, 6.0, hour) * (1.0 - smoothstep(8.0, 10.5, hour));
-        let calm = 1.0 - smoothstep(3.0, 8.0, weather.wind_speed);
+        let calm = 1.0 - smoothstep(3.0, 8.0, wind_speed);
         let mist = 0.25 * dawn * calm * (0.4 + 0.6 * self.wetness.max(weather.cloud_coverage));
         let fog = (weather.fog + mist).min(1.0);
         environment.fog.density = 0.006 * fog * fog + 0.0006 * fog;
@@ -598,6 +628,24 @@ mod tests {
     }
 
     #[test]
+    fn the_tropics_are_warm_all_year() {
+        let at = |day: f32| Calendar {
+            day_of_year: day,
+            hour: 15.0,
+            latitude: 20f32.to_radians(),
+        };
+        for day in [15.0, 120.0, 220.0, 300.0] {
+            let calendar = at(day);
+            assert!((21.0..30.0).contains(&calendar.sea_level_temperature()), "day {day}");
+            assert!(calendar.greenness() > 0.9);
+            assert!(calendar.autumn() < 0.01);
+            assert!(calendar.seasonal_snow_line() > 3000.0);
+        }
+        // Temperate latitudes are as before.
+        assert_eq!(Calendar::default().warmth(), 0.0);
+    }
+
+    #[test]
     fn the_calendar_rolls_over() {
         let mut calendar = Calendar { day_of_year: 364.5, hour: 23.0, ..Calendar::default() };
         calendar.advance(3.0);
@@ -638,6 +686,24 @@ mod tests {
             }
         }
         assert!(flashes > 0);
+    }
+
+    #[test]
+    fn the_wind_can_be_set_by_hand() {
+        let mut climate = Climate::new(Calendar::default());
+        climate.set_weather(Weather::named("storm").unwrap(), 0.0);
+        climate.update(1.0);
+        let mut environment = Environment::default();
+        climate.apply(&mut environment, 0.0);
+        assert!(environment.ocean.wind_speed > 10.0);
+        climate.wind_override = Some((2.0, std::f32::consts::FRAC_PI_2));
+        climate.apply(&mut environment, 0.0);
+        assert_eq!(environment.ocean.wind_speed, 2.0);
+        assert_eq!(environment.ocean.wind_direction, std::f32::consts::FRAC_PI_2);
+        // Blowing toward the east (+x).
+        assert!(environment.precipitation.wind.x > 1.99);
+        // The rest of the storm carries on.
+        assert!(environment.precipitation.rain > 0.5);
     }
 
     #[test]

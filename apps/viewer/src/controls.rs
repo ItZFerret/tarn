@@ -7,8 +7,11 @@ use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 /// Keyboard and mouse state, turned into camera motion once per frame.
-#[derive(Default)]
 pub(crate) struct Controls {
+    /// Flying speed in meters per second (`camera.speed`).
+    pub(crate) speed: f32,
+    /// How many times faster Shift flies (`camera.boost`).
+    pub(crate) boost: f32,
     held: HashSet<KeyCode>,
     looking: bool,
     /// Mouse motion accumulated since the last frame, in pixels.
@@ -17,10 +20,20 @@ pub(crate) struct Controls {
     velocity: Vec3,
 }
 
-impl Controls {
-    /// Base movement speed in meters per second.
-    const SPEED: f32 = 6.0;
-    /// Radians of rotation per pixel of mouse movement.
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            speed: 6.0,
+            boost: 10.0,
+            held: HashSet::new(),
+            looking: false,
+            look_delta: Vec2::ZERO,
+            velocity: Vec3::ZERO,
+        }
+    }
+}
+
+impl Controls {    /// Radians of rotation per pixel of mouse movement.
     const SENSITIVITY: f32 = 0.0025;
 
     pub(crate) fn key(&mut self, key: KeyCode, pressed: bool) {
@@ -61,9 +74,9 @@ impl Controls {
         let wish = camera.right() * axis(KeyCode::KeyD, KeyCode::KeyA)
             + camera.forward() * axis(KeyCode::KeyW, KeyCode::KeyS)
             + Vec3::Y * axis(KeyCode::KeyE, KeyCode::KeyQ);
-        let mut speed = Self::SPEED;
+        let mut speed = self.speed.max(0.0);
         if self.held.contains(&KeyCode::ShiftLeft) {
-            speed *= 10.0;
+            speed *= self.boost.max(1.0);
         }
         if self.held.contains(&KeyCode::ControlLeft) {
             speed *= 0.2;

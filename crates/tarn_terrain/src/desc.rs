@@ -6,6 +6,35 @@
 /// definition. The renderer draws the ocean as one flat plane at this height.
 pub const SEA_LEVEL: f32 = 0.0;
 
+/// The kind of landscape to build. Each has its own fixed layout; the seed
+/// changes the shapes within it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Landform {
+    /// A mountain range in the north-east with glacier-carved valleys and
+    /// foothills running down to a long south-west coast, one main river
+    /// with a lake. See the crate documentation.
+    #[default]
+    Coastal,
+    /// A tropical volcanic island in open ocean, after the older Hawaiian
+    /// islands: an eroded shield volcano with a summit plateau, deep
+    /// amphitheater valleys and sea cliffs on its windward (north-east)
+    /// side, gentle slopes, beaches and a fringing reef to leeward, and a
+    /// younger cone to the south-east. Several rivers run to the sea, with
+    /// waterfalls wherever they leave a cliff. Start from
+    /// [`TerrainDesc::volcanic_island`].
+    Volcanic,
+}
+
+impl Landform {
+    /// A short lowercase name, for file names and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Coastal => "coastal",
+            Self::Volcanic => "volcanic",
+        }
+    }
+}
+
 /// Everything the generator needs to know to build a landscape.
 ///
 /// Two descriptions that compare equal always generate bit-identical
@@ -21,6 +50,8 @@ pub const SEA_LEVEL: f32 = 0.0;
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainDesc {
+    /// The kind of landscape. Default [`Landform::Coastal`].
+    pub landform: Landform,
     /// Selects one landscape out of all possible ones. The overall layout
     /// (mountains in the north-east, ocean in the south-west, one main river
     /// with a lake) is the same for every seed; the seed changes the shapes.
@@ -62,8 +93,12 @@ pub struct TerrainDesc {
     pub river_source_width: f32,
     /// Width of the main river at its mouth in meters. Default 50.
     pub river_mouth_width: f32,
-    /// How many side streams to add to the main river. Default 4.
+    /// How many side streams to add to the main river. Default 4. With
+    /// several rivers, each gets up to this many.
     pub tributaries: u32,
+    /// How many separate rivers reach the sea, each with its own mouth.
+    /// Default 1.
+    pub rivers: u32,
     /// Area the lake on the main river should have, in square meters. The
     /// generator picks the valley site that comes closest. Default 220,000
     /// (roughly 500 m across).
@@ -80,6 +115,7 @@ pub struct TerrainDesc {
 impl Default for TerrainDesc {
     fn default() -> Self {
         Self {
+            landform: Landform::Coastal,
             seed: 7,
             resolution: 2048,
             world_size: 8192.0,
@@ -93,6 +129,7 @@ impl Default for TerrainDesc {
             river_source_width: 6.0,
             river_mouth_width: 50.0,
             tributaries: 4,
+            rivers: 1,
             lake_area: 220_000.0,
             glaciation: 1.0,
             glacier_line: 0.5,
@@ -101,6 +138,26 @@ impl Default for TerrainDesc {
 }
 
 impl TerrainDesc {
+    /// The recipe for a [`Landform::Volcanic`] island: no glaciers and no
+    /// dammed lake, six rivers with a couple of side streams each, a deep
+    /// ocean around it and a 1300 m summit.
+    pub fn volcanic_island() -> Self {
+        Self {
+            landform: Landform::Volcanic,
+            seed: 3,
+            max_height: 1300.0,
+            ocean_depth: 260.0,
+            fluvial_iterations: 35,
+            river_source_width: 4.0,
+            river_mouth_width: 28.0,
+            tributaries: 2,
+            rivers: 6,
+            lake_area: 0.0,
+            glaciation: 0.0,
+            ..Self::default()
+        }
+    }
+
     /// Distance between neighboring height samples in meters.
     pub fn cell_size(&self) -> f32 {
         self.world_size / (self.resolution.max(2) - 1) as f32
@@ -110,6 +167,7 @@ impl TerrainDesc {
     /// This is the description a generated [`Terrain`](crate::Terrain) stores.
     pub fn sanitized(&self) -> Self {
         Self {
+            landform: self.landform,
             seed: self.seed,
             resolution: self.resolution.clamp(64, 8192),
             world_size: self.world_size.max(64.0),
@@ -123,6 +181,7 @@ impl TerrainDesc {
             river_source_width: self.river_source_width.max(1.0),
             river_mouth_width: self.river_mouth_width.max(self.river_source_width.max(1.0)),
             tributaries: self.tributaries,
+            rivers: self.rivers.clamp(1, 16),
             lake_area: self.lake_area.max(0.0),
             glaciation: self.glaciation.clamp(0.0, 2.0),
             glacier_line: self.glacier_line.clamp(0.1, 1.0),

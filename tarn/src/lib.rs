@@ -58,10 +58,11 @@ pub use tarn_render::{
 };
 pub use tarn_rhi::{Device, DeviceDesc, DisplayInfo, GpuTiming, Swapchain};
 pub use tarn_scene::{
-    Atmosphere, Calendar, Camera, Climate, Clouds, Environment, Fog, Foliage, GROUND_KINDS, Ground,
-    GroundLayer, GroundTextures, ImageData, InlandWater, InstanceId, Landscape, Light, Material,
-    MaterialId, MeshData, MeshId, Moon, NightSky, Ocean, Precipitation, Spot, Sun, Surfaces,
-    TextureId, Vertex, Weather,
+    Atmosphere, Calendar, Camera, Climate, Clouds, Effects, Emitter, EmitterKind, Environment, Fog,
+    Foliage, GROUND_KINDS, Ground, GroundLayer, GroundTextures, ImageData, InlandWater, InstanceId,
+    LAVA_BURST_PERIOD, Landscape, Lava, Light, Material, MaterialId, MeshData, MeshId, Moon,
+    NightSky, Ocean, Precipitation, Spot, Sun, Surfaces, TextureId, Vertex, Waterfall, Weather,
+    lava_burst_glow,
 };
 
 pub mod props;

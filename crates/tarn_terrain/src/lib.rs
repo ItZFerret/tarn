@@ -77,6 +77,7 @@
 mod channel;
 mod desc;
 mod erosion;
+mod falls;
 mod flow;
 mod fluvial;
 mod glacial;
@@ -84,6 +85,7 @@ mod grid;
 mod hydrology;
 mod io;
 mod lake;
+mod lava;
 mod masks;
 mod network;
 mod noise;
@@ -91,12 +93,15 @@ mod river;
 mod scatter;
 mod shape;
 mod terrain;
+mod volcano;
 
 #[cfg(test)]
 mod tests;
 
-pub use desc::{SEA_LEVEL, TerrainDesc};
+pub use desc::{Landform, SEA_LEVEL, TerrainDesc};
+pub use falls::Waterfall;
 pub use lake::Lake;
+pub use lava::{LavaFlow, Vent};
 pub use river::{River, RiverPoint};
 pub use scatter::{Placement, ScatterRule};
 pub use terrain::Terrain;

@@ -500,6 +500,11 @@ const MOUTH_BLEND: f32 = 0.5;
 /// Elevation stored where there is no river or lake, far below any ground.
 const NO_WATER: f32 = -1.0e4;
 
+/// Water levels further apart than this across one cell are a waterfall's
+/// top and bottom, not one surface: the water mesh and its margin do not
+/// bridge them (the waterfall is drawn on its own).
+const STEP: f32 = 2.5;
+
 /// The water's elevation and velocity at every sample, spread outward by
 /// [`WATER_MARGIN`] samples into the banks (non-finite elevation where
 /// there is still no water).
@@ -517,6 +522,7 @@ fn spread_water(landscape: &Landscape) -> Option<(Vec<f32>, Vec<[f32; 2]>)> {
                     continue;
                 }
                 let (mut sum, mut sum_flow, mut count) = (0.0, Vec2::ZERO, 0.0);
+                let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
                 for nz in z.saturating_sub(1)..=(z + 1).min(n - 1) {
                     for nx in x.saturating_sub(1)..=(x + 1).min(n - 1) {
                         let neighbor = nz * n + nx;
@@ -524,11 +530,17 @@ fn spread_water(landscape: &Landscape) -> Option<(Vec<f32>, Vec<[f32; 2]>)> {
                             sum += previous[neighbor];
                             sum_flow += Vec2::from(previous_flow[neighbor]);
                             count += 1.0;
+                            low = low.min(previous[neighbor]);
+                            high = high.max(previous[neighbor]);
                         }
                     }
                 }
-                if count > 0.0 {
-                    surface[index] = sum / count;
+                // Never out over a drop: below a waterfall's lip the ground
+                // falls away, and water spread there would hang in the air
+                // (and the cliff under it would be shaded as under water).
+                let level = sum / count;
+                if count > 0.0 && high - low <= STEP && landscape.heights[index] > level - STEP {
+                    surface[index] = level;
                     flow[index] = (sum_flow / count).to_array();
                 }
             }
@@ -547,7 +559,8 @@ fn mouth_dip(level: f32) -> f32 {
 /// drawn, and [`NO_WATER`] away from them, for shaders that need to know
 /// whether a point is under water (caustics, the view from under water).
 /// The margin around the water keeps bilinear filtering at the banks from
-/// mixing in [`NO_WATER`]; the banks there are above the surface anyway.
+/// mixing in [`NO_WATER`]; the banks there are above the surface anyway, and
+/// the margin stops where the ground drops away (at a waterfall's lip).
 fn water_level_samples(landscape: &Landscape) -> Option<Vec<f32>> {
     let (surface, _) = spread_water(landscape)?;
     if !surface.iter().any(|level| level.is_finite()) {
@@ -595,8 +608,15 @@ fn inland_water_mesh(landscape: &Landscape) -> Option<(Vec<WaterVertex>, Vec<u32
     for z in 0..n - 1 {
         for x in 0..n - 1 {
             let corner = z * n + x;
-            let quad = [corner, corner + n, corner + 1, corner + n + 1].map(|index| slots[index]);
+            let corners = [corner, corner + n, corner + 1, corner + n + 1];
+            let quad = corners.map(|index| slots[index]);
             if quad.contains(&u32::MAX) {
+                continue;
+            }
+            let levels = corners.map(|index| surface[index]);
+            let low = levels.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = levels.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if high - low > STEP {
                 continue;
             }
             let [a, b, c, d] = quad;

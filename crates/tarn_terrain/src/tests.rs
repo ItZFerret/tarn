@@ -230,7 +230,7 @@ fn save_and_load_round_trip() {
     assert!(Terrain::load(&garbage).is_err());
     // A resolution that does not match the amount of data is rejected.
     let mut resized = bytes;
-    resized[20..24].copy_from_slice(&512u32.to_le_bytes());
+    resized[24..28].copy_from_slice(&512u32.to_le_bytes());
     std::fs::write(&garbage, &resized).expect("write");
     assert!(Terrain::load(&garbage).is_err());
     std::fs::remove_dir_all(&dir).expect("remove temporary directory");
@@ -277,4 +277,103 @@ fn scatter_respects_its_rule() {
     // Without clustering and limits, underwater placement can be allowed.
     let everywhere = ScatterRule { density: 0.00002, allow_underwater: true, ..Default::default() };
     assert!(terrain.scatter(&everywhere, 1).iter().any(|p| p.position.y < SEA_LEVEL));
+}
+
+/// A small volcanic island, shared by the tests below.
+fn volcanic() -> &'static Terrain {
+    static TERRAIN: OnceLock<Terrain> = OnceLock::new();
+    TERRAIN.get_or_init(|| {
+        Terrain::generate(&TerrainDesc {
+            resolution: 512,
+            erosion_droplets: 120_000,
+            ..TerrainDesc::volcanic_island()
+        })
+    })
+}
+
+#[test]
+fn volcanic_island_stands_in_open_sea() {
+    let terrain = volcanic();
+    let n = terrain.desc.resolution as usize;
+    for i in 0..n {
+        for edge in [i, (n - 1) * n + i, i * n, i * n + n - 1] {
+            assert!(terrain.heights[edge] < SEA_LEVEL, "edge sample {edge} is land");
+        }
+    }
+    let highest = terrain.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(highest > 0.75 * terrain.desc.max_height, "highest point is {highest} m");
+    let land = terrain.heights.iter().filter(|&&h| h > SEA_LEVEL).count();
+    let fraction = land as f32 / terrain.heights.len() as f32;
+    assert!((0.2..0.6).contains(&fraction), "land fraction is {fraction}");
+    // Deep water off the island.
+    let lowest = terrain.heights.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(lowest < -0.8 * terrain.desc.ocean_depth, "deepest sea floor is {lowest} m");
+}
+
+#[test]
+fn volcanic_island_has_several_rivers_and_waterfalls() {
+    let terrain = volcanic();
+    let to_sea = terrain.rivers.iter().filter(|river| river.points.last().unwrap().position.y <= 0.01);
+    assert!(to_sea.count() >= 3, "fewer than three rivers reach the sea");
+    for river in &terrain.rivers {
+        for pair in river.points.windows(2) {
+            assert!(pair[1].position.y <= pair[0].position.y + 1e-4, "a river runs uphill");
+        }
+    }
+    assert!(terrain.waterfalls.len() >= 3, "only {} waterfalls", terrain.waterfalls.len());
+    for fall in &terrain.waterfalls {
+        assert!(fall.drop() >= 8.0 - 1e-3, "a waterfall drops only {} m", fall.drop());
+        assert!(fall.width > 0.0 && fall.speed > 0.0);
+        for pair in fall.points.windows(2) {
+            assert!(pair[1].y <= pair[0].y + 1e-4, "waterfall water rises");
+            assert!(pair[0].distance(pair[1]) < 6.0, "waterfall points too far apart");
+        }
+        if fall.into_sea {
+            assert!(fall.points.last().unwrap().y.abs() < 1e-3, "a fall into the sea ends above it");
+        }
+    }
+    // Inland water lies above its bed, and pools churn no faster than 3.6 m/s.
+    for i in 0..terrain.heights.len() {
+        if is_wet(terrain, i) {
+            assert!(terrain.water_surface[i] > terrain.heights[i], "water under the ground at {i}");
+            let [vx, vz] = terrain.water_flow[i];
+            assert!(vx.hypot(vz) <= 3.61, "flow too fast at {i}");
+        }
+    }
+}
+
+#[test]
+fn volcano_has_a_lava_lake_that_flows_to_the_sea() {
+    let terrain = volcanic();
+    assert_eq!(terrain.vents.len(), 1, "no lava lake");
+    let vent = terrain.vents[0];
+    assert!(vent.radius > 50.0 && vent.position.y > 100.0, "{vent:?}");
+    // The crater walls rise around the lava.
+    assert!(terrain.height(vent.position.x, vent.position.z) < vent.position.y);
+    assert!(terrain.water_height(vent.position.x, vent.position.z).is_none(), "the crater holds water");
+    assert_eq!(terrain.lava_flows.len(), 1, "no lava flow");
+    let lava = &terrain.lava_flows[0];
+    for pair in lava.points.windows(2) {
+        assert!(pair[1].y <= pair[0].y + 1e-4, "lava runs uphill");
+    }
+    assert!(lava.points.last().unwrap().y < 1.0, "the lava does not reach the sea");
+    // No river runs in the lava's channel.
+    let wet = lava
+        .points
+        .iter()
+        .filter(|p| terrain.water_height(p.x, p.z).is_some_and(|level| level > SEA_LEVEL))
+        .count();
+    assert_eq!(wet, 0, "river water on the lava's course");
+}
+
+#[test]
+fn volcanic_island_save_and_load_round_trip() {
+    let terrain = volcanic();
+    let dir = std::env::temp_dir().join(format!("tarn_volcanic_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    let path = dir.join("terrain.bin");
+    terrain.save(&path).expect("save");
+    let loaded = Terrain::load(&path).expect("load");
+    assert!(*terrain == loaded, "loaded terrain differs from the saved one");
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
 }

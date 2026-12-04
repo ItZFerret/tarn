@@ -3,7 +3,9 @@
 
 use crate::desc::{SEA_LEVEL, TerrainDesc};
 use crate::grid::{Grid, upsample};
+use crate::falls::Waterfall;
 use crate::lake::Lake;
+use crate::lava::{LavaFlow, Vent};
 use crate::masks::{self, MaskInputs};
 use crate::river::River;
 use crate::shape::Layout;
@@ -71,6 +73,16 @@ pub struct Terrain {
     pub rivers: Vec<River>,
     /// The lakes. Each has one level surface.
     pub lakes: Vec<Lake>,
+    /// Waterfalls and cascades, where rivers leave a cliff. Only the
+    /// volcanic landform has them: the coastal one starts its rivers below
+    /// their steep headwaters. Each sits between the end of one river in
+    /// [`rivers`](Self::rivers) and the start of another, or the sea.
+    pub waterfalls: Vec<Waterfall>,
+    /// Lava lakes in active craters (the volcanic landform's young cone).
+    pub vents: Vec<Vent>,
+    /// Lava running from the vents to the sea, in channels cut into
+    /// [`heights`](Self::heights).
+    pub lava_flows: Vec<LavaFlow>,
 }
 
 impl Terrain {
@@ -146,12 +158,16 @@ impl Terrain {
         progress("thermal erosion");
         let second_half = desc.thermal_iterations - first_half;
         erosion::thermal(&mut heights, grid, &talus, second_half, Some(&mut scree));
+        layout.reshape(&mut heights, grid);
         layout.add_outcrops(&mut heights, grid);
         fit_relief(&mut heights, desc.max_height);
         sink_edges(&mut heights, grid);
 
         progress("hydrology");
-        let water = hydrology::build(&mut heights, grid, &desc);
+        let crater = layout.volcano.as_ref().map(|volcano| {
+            (volcano.cone * layout.scale, crate::volcano::CRATER_RADIUS)
+        });
+        let water = hydrology::build(&mut heights, grid, &desc, crater);
 
         progress("surface masks");
         let masks = masks::build(
@@ -175,6 +191,9 @@ impl Terrain {
             shore_distance: masks.shore_distance,
             rivers: water.rivers,
             lakes: water.lakes,
+            waterfalls: water.waterfalls,
+            vents: water.vents,
+            lava_flows: water.lava_flows,
         }
     }
 

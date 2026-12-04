@@ -541,6 +541,12 @@ impl OceanSystem {
         Ok(())
     }
 
+    /// Whether the waves were simulated this frame, and so whether
+    /// [`render`](Self::render) copied the scene before drawing water.
+    pub(crate) fn simulated(&self) -> bool {
+        self.simulated
+    }
+
     /// Bindless index of a `StructuredBuffer<OceanConstants>` holding this
     /// frame's waves, or `None` while they are not simulated.
     pub(crate) fn constants_srv(&self, device: &Device) -> Option<u32> {

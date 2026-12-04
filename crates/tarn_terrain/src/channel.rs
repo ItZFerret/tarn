@@ -11,6 +11,12 @@
 //!   has banks instead of sitting in a trench or on a ledge.
 //! - Every channel and lake cell gets its water surface elevation and its
 //!   surface velocity.
+//! - Plunge pools below waterfalls are round basins whose water churns
+//!   outward from where the fall lands, fast enough to foam.
+//!
+//! Where a river goes over a waterfall its channel stops at the lip: the
+//! samples there are clipped (see [`Sample::clip`]) so that neither the bed
+//! nor the banks wear the cliff edge down.
 
 use crate::desc::SEA_LEVEL;
 use crate::grid::{Grid, smoothstep};
@@ -35,16 +41,25 @@ pub(crate) fn carve(
     lakes: &LakeMap,
 ) -> (Vec<f32>, Vec<[f32; 2]>) {
     let len = heights.len();
-    // For every cell near a river, find the closest sample.
+    let pools_from = network.samples.len();
+    let sample_at = |k: usize| {
+        if k < pools_from { &network.samples[k] } else { &network.pools[k - pools_from] }
+    };
+    // For every cell near a river, find the closest sample. Cells beyond a
+    // waterfall's lip are guarded: no channel shapes them.
     let mut nearest = vec![f32::INFINITY; len];
     let mut owner = vec![0u32; len];
-    for (k, sample) in network.samples.iter().enumerate() {
+    let mut guarded = vec![false; len];
+    for (k, sample) in network.samples.iter().chain(&network.pools).enumerate() {
         if sample.lake {
             continue;
         }
         let reach = half_width(sample) + bank_width(sample, grid);
         grid.for_each_within((sample.pos.x, sample.pos.y), reach, |i, dist| {
-            if dist < nearest[i] {
+            let (x, z) = grid.world_of(i);
+            if !sample.reaches(glam::Vec2::new(x, z)) {
+                guarded[i] = true;
+            } else if dist < nearest[i] {
                 nearest[i] = dist;
                 owner[i] = k as u32;
             }
@@ -63,7 +78,8 @@ pub(crate) fn carve(
         if dist == f32::INFINITY || lakes.id[i] != NO_LAKE {
             continue;
         }
-        let sample = &network.samples[owner[i] as usize];
+        let pool = owner[i] as usize >= pools_from;
+        let sample = sample_at(owner[i] as usize);
         let half = half_width(sample);
         if dist < half {
             // Inside the channel: a rounded bed, deepest in the middle.
@@ -71,10 +87,20 @@ pub(crate) fn carve(
             let bed = sample.surface - 0.1 - (sample.depth - 0.1).max(0.0) * (1.0 - t * t);
             heights[i] = heights[i].min(bed);
             if sample.surface > SEA_LEVEL + ESTUARY {
-                let speed = sample.speed * (1.0 - 0.7 * t * t);
                 water_surface[i] = sample.surface;
-                water_flow[i] = [sample.dir.x * speed, sample.dir.y * speed];
+                water_flow[i] = if pool {
+                    // Churning outward from where the fall lands.
+                    let (x, z) = grid.world_of(i);
+                    let out = (glam::Vec2::new(x, z) - sample.pos).normalize_or_zero();
+                    let speed = 3.6 * (1.0 - 0.6 * t);
+                    [out.x * speed, out.y * speed]
+                } else {
+                    let speed = sample.speed * (1.0 - 0.7 * t * t);
+                    [sample.dir.x * speed, sample.dir.y * speed]
+                };
             }
+        } else if pool && heights[i] > sample.surface + 6.0 {
+            // The cliff behind a plunge pool stays a cliff.
         } else {
             // On the bank: pull the ground toward a gently rising flood
             // plain, strongly next to the water and not at all at the edge.
@@ -94,7 +120,7 @@ pub(crate) fn carve(
             continue;
         }
         for (j, _) in grid.neighbors(i) {
-            if water_surface[j] == f32::NEG_INFINITY && heights[j] > SEA_LEVEL {
+            if water_surface[j] == f32::NEG_INFINITY && heights[j] > SEA_LEVEL && !guarded[j] {
                 heights[j] = heights[j].max(level + 0.03);
             }
         }

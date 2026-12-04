@@ -69,6 +69,17 @@ pub(crate) struct Sample {
     pub(crate) speed: f32,
     /// Whether this step crosses a lake.
     pub(crate) lake: bool,
+    /// A line this sample's channel stops at, where its river goes over a
+    /// waterfall: `(point, normal)`. Ground on the `normal` side of the
+    /// line through `point` is left alone, so the cliff keeps its edge.
+    pub(crate) clip: Option<(Vec2, Vec2)>,
+}
+
+impl Sample {
+    /// Whether the channel of this sample may shape the ground at `p`.
+    pub(crate) fn reaches(&self, p: Vec2) -> bool {
+        self.clip.is_none_or(|(point, normal)| (p - point).dot(normal) <= 0.0)
+    }
 }
 
 /// All rivers as one list of samples; `rivers[0]` is the main river.
@@ -77,6 +88,11 @@ pub(crate) struct Network {
     pub(crate) samples: Vec<Sample>,
     /// The range of `samples` belonging to each river.
     pub(crate) rivers: Vec<Range<usize>>,
+    /// Plunge pools at the foot of waterfalls: round basins, one sample
+    /// each, `width` across.
+    pub(crate) pools: Vec<Sample>,
+    /// The waterfalls between the rivers' reaches.
+    pub(crate) falls: Vec<crate::falls::Waterfall>,
 }
 
 impl Network {
@@ -122,6 +138,10 @@ pub(crate) struct Tracer<'a> {
     pub(crate) source_area: f32,
     /// Catchment of the main river at its mouth, in square meters.
     pub(crate) mouth_area: f32,
+    /// Whether rivers may end or start at a cliff. The ground under a
+    /// sample then ignores cells far below the channel, which are the foot
+    /// of a waterfall rather than the river's bed.
+    pub(crate) cliffs: bool,
 }
 
 impl Tracer<'_> {
@@ -267,9 +287,16 @@ impl Tracer<'_> {
     /// stored reliably in the height grid: where it runs diagonally, the
     /// ground interpolated between its cells and its banks would rise
     /// above the water and cut the river into separate pools.
-    fn width(&self, area: f32) -> f32 {
+    pub(crate) fn width(&self, area: f32) -> f32 {
+        self.natural_width(area).max(3.0 * self.grid.cell)
+    }
+
+    /// Width in meters a river draining `area` square meters would have if
+    /// it did not have to fit the grid: from `river_source_width` to
+    /// `river_mouth_width`.
+    pub(crate) fn natural_width(&self, area: f32) -> f32 {
         let (narrow, wide) = (self.desc.river_source_width, self.desc.river_mouth_width);
-        (narrow + (wide - narrow) * self.size(area)).max(3.0 * self.grid.cell)
+        narrow + (wide - narrow) * self.size(area)
     }
 
     /// A sample at `pos` for a river draining `area` square meters there.
@@ -283,6 +310,7 @@ impl Tracer<'_> {
             depth: 1.0 + 3.0 * share,
             speed: 0.0,
             lake: self.lakes.id[self.grid.nearest(pos.x, pos.y)] != NO_LAKE,
+            clip: None,
         }
     }
 
@@ -295,8 +323,17 @@ impl Tracer<'_> {
         }
         let mut lowest = f32::INFINITY;
         let reach = half_width(sample);
+        let floor = if self.cliffs {
+            let center = self.flow.filled[self.grid.nearest(sample.pos.x, sample.pos.y)];
+            center - (0.5 * reach).max(3.0)
+        } else {
+            f32::NEG_INFINITY
+        };
         self.grid.for_each_within((sample.pos.x, sample.pos.y), reach, |i, _| {
-            lowest = lowest.min(self.flow.filled[i].max(SEA_LEVEL));
+            let level = self.flow.filled[i].max(SEA_LEVEL);
+            if level >= floor {
+                lowest = lowest.min(level);
+            }
         });
         lowest
     }

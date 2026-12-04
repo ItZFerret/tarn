@@ -5,11 +5,61 @@ use std::path::Path;
 use tarn::asset::{TextureCache, TextureOptions};
 use tarn::prelude::*;
 use tarn::props::{self, Prop};
-use tarn::terrain::{ScatterRule, Terrain, TerrainDesc};
+use tarn::terrain::{Landform, ScatterRule, Terrain, TerrainDesc};
 use tarn::world;
+use tarn::lava_burst_glow;
 use tracing::info;
 
 use crate::tour::{Stop, Tour};
+
+mod volcanic;
+
+/// How thickly a landscape is planted: the forest, the undergrowth and the
+/// rocks each as a share of the usual amount (0 to 2), and how high the
+/// forest climbs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Foliage {
+    /// Trees (tree ferns on a volcanic island).
+    pub(crate) forest: f32,
+    /// Ferns under the trees and in the open.
+    pub(crate) undergrowth: f32,
+    /// Rocks and boulders.
+    pub(crate) rocks: f32,
+    /// Altitude in meters above which no forest grows.
+    pub(crate) tree_line: f32,
+}
+
+impl Foliage {
+    /// The usual planting for `landform`.
+    pub(crate) fn usual(landform: Landform) -> Self {
+        let tree_line = match landform {
+            Landform::Volcanic => volcanic::TREE_LINE,
+            _ => world::TREE_LINE,
+        };
+        Self { forest: 1.0, undergrowth: 1.0, rocks: 1.0, tree_line }
+    }
+
+    /// `foliage`'s amounts held to 0..=2 (more could fill the GPU's memory
+    /// with plants) and its tree line to sea level and above.
+    fn clamped(&self) -> Self {
+        Self {
+            forest: self.forest.clamp(0.0, 2.0),
+            undergrowth: self.undergrowth.clamp(0.0, 2.0),
+            rocks: self.rocks.clamp(0.0, 2.0),
+            tree_line: self.tree_line.max(0.0),
+        }
+    }
+
+    /// Thins the forest's color on the distant ground (beyond where trees
+    /// are drawn) to match a thinner forest.
+    fn thin_canopy(&self, landscape: &mut Landscape) {
+        if self.forest < 1.0 {
+            for mask in &mut landscape.masks {
+                mask[3] = (f32::from(mask[3]) * self.forest) as u8;
+            }
+        }
+    }
+}
 
 /// A scene the viewer can show: what is in it and where the camera starts.
 pub(crate) struct Scene {
@@ -20,8 +70,20 @@ pub(crate) struct Scene {
     /// Instances that turn over time, with their position and turn rate in
     /// radians per second.
     spinners: Vec<(InstanceId, Vec3, f32)>,
-    /// Local lights, and which of them flicker like fire.
-    lights: Vec<(Light, bool)>,
+    /// Local lights, and how each of them flickers.
+    lights: Vec<(Light, Flicker)>,
+}
+
+/// How a scene's light changes over time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flicker {
+    /// It does not.
+    Steady,
+    /// A few unrelated wobbles, like fire.
+    Fire,
+    /// It flares with the lava bursts of the emitter with this seed (see
+    /// `lava_burst_glow`), by this much at the height of a large burst.
+    Lava(u32, f32),
 }
 
 impl Scene {
@@ -95,19 +157,41 @@ impl Scene {
         compress: bool,
     ) -> Result<Self> {
         let terrain = world::cached_terrain(&TerrainDesc::default(), &asset_dir.join("cache"))?;
+        let foliage = Foliage::usual(Landform::Coastal);
+        Self::coastal(device, renderer, &terrain, &foliage, asset_dir, compress)
+    }
+
+    /// A scene dressed like [`Scene::island`] (temperate forest, lanterns
+    /// round the lake) on any terrain, generated or not, planted as
+    /// `foliage` says. Waterfalls the terrain has are drawn too.
+    pub(crate) fn coastal(
+        device: &mut Device,
+        renderer: &mut Renderer,
+        terrain: &Terrain,
+        foliage: &Foliage,
+        asset_dir: &Path,
+        compress: bool,
+    ) -> Result<Self> {
+        let foliage = foliage.clamped();
         let textures = TextureOptions {
             compress,
             cache: Some(TextureCache::new(asset_dir.join("cache").join("textures"))),
         };
         let polyhaven = asset_dir.join("polyhaven");
         let layers = world::standard_ground_with(device, renderer, &polyhaven, &textures)?;
-        let mut landscape = world::landscape_from_terrain(&terrain, layers);
+        let mut landscape = world::landscape_from_terrain_with(terrain, layers, foliage.tree_line);
+        foliage.thin_canopy(&mut landscape);
         // Trees are drawn out to about this far; beyond it the ground takes
         // on the color of the forest.
         landscape.canopy_distance = 1300.0;
         renderer.set_landscape(device, &landscape)?;
-        populate_island(device, renderer, &terrain, &polyhaven, &textures)?;
-        let lights = island_lights(device, renderer, &terrain)?;
+        populate_island(device, renderer, terrain, &foliage, &polyhaven, &textures)?;
+        if !terrain.waterfalls.is_empty() {
+            let effects = volcanic::terrain_effects(terrain);
+            info!(waterfalls = effects.waterfalls.len(), "waterfalls");
+            renderer.set_effects(device, &effects)?;
+        }
+        let lights = island_lights(device, renderer, terrain)?;
         info!(lights = lights.len(), "island ready");
 
         // Start on the hills above the lake, looking down the valley to the sea.
@@ -117,7 +201,7 @@ impl Scene {
         let target = vec3(lake.x - 200.0, terrain.height(lake.x, lake.y), lake.y + 200.0);
         Ok(Self {
             camera: Camera::looking_at(position, target),
-            tour: Some(island_tour(&terrain)),
+            tour: Some(island_tour(terrain)),
             spinners: Vec::new(),
             lights,
         })
@@ -135,23 +219,32 @@ impl Scene {
                 Quat::from_rotation_y(time * rate) * Quat::from_rotation_x(time * rate * 0.7);
             renderer.set_transform(instance, Mat4::from_rotation_translation(rotation, position));
         }
-        if self.lights.iter().any(|&(_, flickers)| flickers) {
+        if self.lights.iter().any(|&(_, flicker)| flicker != Flicker::Steady) {
             let lights: Vec<Light> = self
                 .lights
                 .iter()
                 .enumerate()
-                .map(|(index, &(light, flickers))| {
-                    if !flickers {
-                        return light;
+                .map(|(index, &(light, flicker))| match flicker {
+                    Flicker::Steady => light,
+                    Flicker::Fire => {
+                        // A few unrelated wobbles, never quite repeating.
+                        let t = time + index as f32 * 1.7;
+                        let wobble = (t * 7.3).sin() * 0.08
+                            + (t * 13.1).sin() * 0.06
+                            + (t * 2.9).sin() * 0.1;
+                        let mut flame = light;
+                        flame.intensity *= 1.0 + wobble;
+                        flame.position.y += wobble * 0.15;
+                        flame
                     }
-                    // Fire: a few unrelated wobbles, never quite repeating.
-                    let t = time + index as f32 * 1.7;
-                    let wobble =
-                        (t * 7.3).sin() * 0.08 + (t * 13.1).sin() * 0.06 + (t * 2.9).sin() * 0.1;
-                    let mut flame = light;
-                    flame.intensity *= 1.0 + wobble;
-                    flame.position.y += wobble * 0.15;
-                    flame
+                    Flicker::Lava(seed, flare) => {
+                        // A slow seethe, and a flare with each burst.
+                        let t = time + index as f32 * 2.3;
+                        let seethe = (t * 0.9).sin() * 0.05 + (t * 2.3).sin() * 0.03;
+                        let mut glow = light;
+                        glow.intensity *= 1.0 + seethe + flare * lava_burst_glow(seed, time);
+                        glow
+                    }
                 })
                 .collect();
             renderer.set_lights(device, &lights)?;
@@ -282,6 +375,7 @@ fn populate_island(
     device: &mut Device,
     renderer: &mut Renderer,
     terrain: &Terrain,
+    foliage: &Foliage,
     polyhaven: &Path,
     textures: &TextureOptions,
 ) -> Result<()> {
@@ -304,11 +398,13 @@ fn populate_island(
     // --- Forest ---
     let firs =
         load_props(device, renderer, &mut models, "fir_sapling_medium", &props::TREES, textures)?;
+    let tree_line = foliage.tree_line;
+    let forest_density = |x: f32, z: f32| world::forest_density_below(terrain, x, z, tree_line);
     let rule = ScatterRule {
         min_altitude: 3.0,
-        max_altitude: world::TREE_LINE,
+        max_altitude: tree_line,
         max_slope: 34f32.to_radians(),
-        density: 0.02,
+        density: 0.02 * foliage.forest,
         min_spacing: 3.2,
         min_water_distance: 4.0,
         // The scans are of young trees; the forest is grown.
@@ -317,8 +413,9 @@ fn populate_island(
         ..ScatterRule::default()
     };
     let mut trees = 0;
-    for spot in terrain.scatter(&rule, 11) {
-        let density = world::forest_density(terrain, spot.position.x, spot.position.z);
+    let spots = if foliage.forest > 0.0 { terrain.scatter(&rule, 11) } else { Vec::new() };
+    for spot in spots {
+        let density = forest_density(spot.position.x, spot.position.z);
         // Outside the stands a rare tree stands alone.
         if roll(spot.position, 1.0) > density.max(0.012) {
             continue;
@@ -339,7 +436,11 @@ fn populate_island(
     let mut placed_rocks = 0;
     let mut place_rocks =
         |renderer: &mut Renderer, rule: &ScatterRule, seed: u64, near_water: f32| {
-            for spot in terrain.scatter(rule, seed) {
+            if foliage.rocks <= 0.0 {
+                return;
+            }
+            let rule = ScatterRule { density: rule.density * foliage.rocks, ..rule.clone() };
+            for spot in terrain.scatter(&rule, seed) {
                 let (x, z) = (spot.position.x, spot.position.z);
                 if near_water > 0.0 && world::shore_distance(terrain, x, z) > near_water {
                     continue;
@@ -380,7 +481,7 @@ fn populate_island(
     place_rocks(
         renderer,
         &ScatterRule {
-            min_altitude: world::TREE_LINE - 40.0,
+            min_altitude: tree_line - 40.0,
             max_slope: 42f32.to_radians(),
             density: 0.008,
             min_spacing: 1.5,
@@ -415,9 +516,9 @@ fn populate_island(
     let ferns = load_props(device, renderer, &mut models, "fern_02", &props::PLANTS, textures)?;
     let rule = ScatterRule {
         min_altitude: 3.0,
-        max_altitude: world::TREE_LINE,
+        max_altitude: tree_line,
         max_slope: 32f32.to_radians(),
-        density: 0.03,
+        density: 0.03 * foliage.undergrowth,
         min_spacing: 0.8,
         cluster_scale: 14.0,
         cluster_threshold: 0.45,
@@ -427,8 +528,9 @@ fn populate_island(
         ..ScatterRule::default()
     };
     let mut placed_ferns = 0;
-    for spot in terrain.scatter(&rule, 31) {
-        let density = world::forest_density(terrain, spot.position.x, spot.position.z);
+    let spots = if foliage.undergrowth > 0.0 { terrain.scatter(&rule, 31) } else { Vec::new() };
+    for spot in spots {
+        let density = forest_density(spot.position.x, spot.position.z);
         if roll(spot.position, 4.0) > density {
             continue;
         }
@@ -453,7 +555,7 @@ fn island_lights(
     device: &mut Device,
     renderer: &mut Renderer,
     terrain: &Terrain,
-) -> Result<Vec<(Light, bool)>> {
+) -> Result<Vec<(Light, Flicker)>> {
     // A lantern's flame shows as a small glowing ball; the light's own ball
     // is a little larger so that the glass does not shadow it.
     const LANTERN_RADIUS: f32 = 0.1;
@@ -505,13 +607,19 @@ fn island_lights(
             renderer.add_instance(flame, flame_material, Mat4::from_translation(position));
             let light =
                 Light::point(position, LANTERN_COLOR, LANTERN_CANDELA, LANTERN_RADIUS * 1.2);
-            lights.push((light, false));
+            lights.push((light, Flicker::Steady));
         }
     }
 
-    // The campfire in the glade the tour flies through.
+    // The campfire in the glade the tour flies through, if a generated
+    // terrain has dry land there.
     let glade = vec2(250.0, -670.0);
     let ground = terrain.height(glade.x, glade.y);
+    if ground < 2.0 || terrain.water_height(glade.x, glade.y).is_some_and(|water| water > ground) {
+        let plain: Vec<Light> = lights.iter().map(|&(light, _)| light).collect();
+        renderer.set_lights(device, &plain)?;
+        return Ok(lights);
+    }
     let embers = renderer.add_mesh(device, &MeshData::sphere(FIRE_RADIUS, 16))?;
     let embers_material = renderer.add_material(Material {
         base_color: [1.0, 0.5, 0.2, 1.0],
@@ -526,7 +634,7 @@ fn island_lights(
     );
     let light =
         Light::point(fire + vec3(0.0, 0.35, 0.0), FIRE_COLOR, FIRE_CANDELA, FIRE_RADIUS * 1.3);
-    lights.push((light, true));
+    lights.push((light, Flicker::Fire));
 
     let plain: Vec<Light> = lights.iter().map(|&(light, _)| light).collect();
     for light in &plain {
